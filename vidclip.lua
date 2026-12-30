@@ -45,10 +45,18 @@ mp.add_forced_key_binding("DOWN", "b-", nudge("b", -0.1), rep)
 mp.add_forced_key_binding("UP", "b+", nudge("b", 0.1), rep)
 mp.add_forced_key_binding("i", "a-here", here("a"))
 mp.add_forced_key_binding("o", "b-here", here("b"))
-mp.add_forced_key_binding("ENTER", "save", function()
+-- mpv's own key for A-B loops, which would clear this one
+mp.add_forced_key_binding("l", "keep-loop", function() end)
+local function save()
+  local a, b = mp.get_property_number("ab-loop-a"), mp.get_property_number("ab-loop-b")
+  if not (a and b) then
+    return
+  end
   local f = assert(io.open(out, "w"))
-  f:write(mp.get_property_number("ab-loop-a"), " ", mp.get_property_number("ab-loop-b"))
+  f:write(a, " ", b)
   f:close()
   mp.command("quit")
-end)
+end
+mp.add_forced_key_binding("ENTER", "save", save)
+mp.add_forced_key_binding("KP_ENTER", "save-keypad", save)
 mp.register_event("file-loaded", show)

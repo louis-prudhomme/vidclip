@@ -153,6 +153,27 @@ class Keys(unittest.TestCase):
         self.assertEqual(self.mpv.wait(10), 0)
         self.assertEqual([round(float(t), 3) for t in self.chosen.read_text().split()], [4.9, 8.1])
 
+    def test_enter_of_the_keypad_saves(self):
+        self.start(5, 8)
+        self.press("KP_ENTER")
+        self.assertEqual(self.mpv.wait(10), 0)
+        self.assertTrue(self.chosen.exists())
+
+    def test_l_does_not_clear_the_loop(self):
+        """mpv's own key for A-B loops."""
+        self.start(5, 8)
+        self.press("l", "LEFT")
+        self.assertLoop(4.9, 8)
+
+    def test_enter_without_a_loop_writes_nothing(self):
+        self.start(5, 8)
+        self.command("set_property", "ab-loop-a", "no")
+        self.press("ENTER")
+        self.command("get_property", "pause")  # still there
+        self.press("q")
+        self.mpv.wait(10)
+        self.assertFalse(self.chosen.exists())
+
     def test_q_does_not_save(self):
         self.start(5, 8)
         self.press("LEFT", "q")
@@ -166,8 +187,11 @@ class WholeTool(unittest.TestCase):
         home = Path(tmp.name) / "home"
         cache = home / ("Library/Caches/vidclip" if sys.platform == "darwin" else ".cache/vidclip")
         tools = home / "bin"
-        for folder in (cache, tools):
+        scripts = home / ".config/mpv/scripts"
+        for folder in (cache, tools, scripts, home / "clips"):
             folder.mkdir(parents=True)
+        # The user's own mpv scripts could take vidclip's keys
+        (scripts / "own.lua").write_text(f'io.open("{home}/own-script-ran", "w"):close()')
         shutil.copy(video, cache / "abcdefghijk.mkv")
         segs = [{"utf8": "bonjour"}, {"utf8": " tout", "tOffsetMs": 500}, {"utf8": " le monde", "tOffsetMs": 1000}]
         (cache / "abcdefghijk.fr-orig.json3").write_text(
@@ -189,6 +213,7 @@ class WholeTool(unittest.TestCase):
             **os.environ,
             "HOME": str(home),
             "XDG_CACHE_HOME": "",
+            "XDG_CONFIG_HOME": "",
             "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
         }
         result = subprocess.run(
@@ -207,6 +232,7 @@ class WholeTool(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+        self.assertFalse((home / "own-script-ran").exists())
         entry = json.loads((home / "clips/library.jsonl").read_text(encoding="utf-8"))
         self.assertEqual((entry["quote"], entry["start"]), ("bonjour tout", 4.7))
         probe = subprocess.run(
@@ -215,7 +241,7 @@ class WholeTool(unittest.TestCase):
                 "-v",
                 "error",
                 "-show_entries",
-                "stream=codec_name,width:format=duration",
+                "stream=codec_name,width,pix_fmt:format=duration",
                 "-of",
                 "json",
                 str(home / "clips/bonjour-tout.mp4"),
@@ -227,6 +253,9 @@ class WholeTool(unittest.TestCase):
         data = json.loads(probe.stdout)
         self.assertEqual([s["codec_name"] for s in data["streams"]], ["h264", "aac"])
         self.assertEqual(data["streams"][0]["width"], 480)
+        self.assertEqual(data["streams"][0]["pix_fmt"], "yuv420p")  # the video is in yuv444p, which few players read
+        clip = (home / "clips/bonjour-tout.mp4").read_bytes()
+        self.assertLess(clip.index(b"moov"), clip.index(b"mdat"))  # plays before it is all downloaded
         self.assertAlmostEqual(float(data["format"]["duration"]), entry["end"] - entry["start"], delta=0.1)
 
 

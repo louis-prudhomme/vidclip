@@ -6,10 +6,12 @@ EndToEnd runs the script itself, with stand-ins for yt-dlp, mpv and ffmpeg on th
 import importlib.util
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import unittest
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -56,6 +58,24 @@ class Tokens(unittest.TestCase):
     def test_ligatures(self):
         self.assertEqual(vidclip.tokens("Cœur, Lætitia"), ["coeur", "laetitia"])
 
+    def test_letters_that_are_not_an_accented_one(self):
+        self.assertEqual(vidclip.tokens("Łódź, Straße, smørrebrød"), ["lodz", "strasse", "smorrebrod"])
+
+    def test_other_alphabets(self):
+        for text, expected in (
+            ("Привет, мой мир!", ["привет", "мой", "мир"]),
+            ("Ещё", ["еще"]),
+            ("Γειά σου", ["γεια", "σου"]),
+            ("مَرْحَبًا بالعالم", ["مرحبا", "بالعالم"]),
+            ("नमस्ते दुनिया", ["नमस्ते", "दुनिया"]),
+            ("안녕하세요 여러분", ["안녕하세요", "여러분"]),
+        ):
+            with self.subTest(text):
+                self.assertEqual(vidclip.tokens(text), expected)
+
+    def test_languages_without_spaces_have_a_token_per_character(self):
+        self.assertEqual(vidclip.tokens("今日は、いい OK"), ["今", "日", "は", "い", "い", "ok"])
+
 
 class LoadWords(unittest.TestCase):
     def test_times_of_words(self):
@@ -94,8 +114,73 @@ class Search(unittest.TestCase):
     def test_nothing_alike(self):
         self.assertEqual(vidclip.search(self.words, "xylophone"), [])
 
+    def found(self, text, phrase):
+        """What the best match of the phrase says, in captions of one line."""
+        words = load(captions((0, text)))
+        matches = vidclip.search(words, phrase)
+        return vidclip.quote(words, *matches[0][1:]) if matches else None
+
+    def test_sounds_in_brackets_are_not_words(self):
+        text = "alors bonjour [Musique] tout le [ __ ] monde ici"
+        self.assertEqual(self.found(text, "bonjour tout le monde"), "bonjour tout le monde")
+        self.assertEqual(self.found(text, "bonjour [Musique] tout"), "bonjour tout")
+
+    def test_words_more_or_less_than_in_the_captions(self):
+        for text, phrase, expected in (
+            ("alors il y a euh vraiment un gros problème ici", "il y a vraiment un gros problème", None),
+            ("il faut manger des pommes tous les jours", "manger pommes", "manger des pommes"),
+            (
+                "il faut manger des pommes tous les jours",
+                "il faut vraiment manger des pommes",
+                "il faut manger des pommes",
+            ),
+            ("il a dit 20 000 euros hier", "20000 euros", "20 000 euros"),
+        ):
+            with self.subTest(phrase):
+                expected = expected or "il y a euh vraiment un gros problème"
+                self.assertEqual(self.found(text, phrase), expected)
+
+    def test_other_alphabets(self):
+        self.assertEqual(self.found("ну привет мой мир сегодня", "Привет, мой мир"), "привет мой мир")
+        # Captions do not cut Japanese where the user puts a space, or none
+        words = load(
+            {
+                "events": [
+                    {
+                        "tStartMs": 0,
+                        "dDurationMs": 900,
+                        "segs": [{"utf8": "今日は"}, {"utf8": "いい天気ですね", "tOffsetMs": 300}],
+                    }
+                ]
+            }
+        )
+        _, first, last = vidclip.search(words, "は いい天気")[0]
+        self.assertEqual(vidclip.quote(words, first, last), "はいい天気")
+
+    def test_how_alike_the_words_have_to_be(self):
+        self.assertEqual(self.found("je suis constant", "je suis comptant"), "je suis constant")
+        self.assertEqual(self.found("il mange du pain", "il range du foin"), "il mange du pain")
+        self.assertIsNone(self.found("il mange du pain", "on chante du jazz"))
+
+    def test_returns_every_match(self):
+        words = load(captions(*[(5000 * i, "voilà c'est ça") for i in range(30)]))
+        self.assertEqual(len(vidclip.search(words, "voilà c'est ça")), 30)
+
     def test_quote_writes_an_elided_word_once(self):
         self.assertEqual(vidclip.quote(self.words, 0, 2), "j'ai été")
+
+    def test_quote_of_a_segment_with_several_words(self):
+        words = load({"events": [{"tStartMs": 0, "dDurationMs": 4000, "segs": [{"utf8": "j'ai vu l'homme là"}]}]})
+        self.assertEqual(vidclip.quote(words, 0, len(words) - 1), "j'ai vu l'homme là")
+
+    def test_quote_keeps_the_words_around_punctuation(self):
+        segs = [{"utf8": "- - oui"}, {"utf8": " - non", "tOffsetMs": 500}, {"utf8": " si", "tOffsetMs": 900}]
+        words = load({"events": [{"tStartMs": 0, "dDurationMs": 1000, "segs": segs}]})
+        self.assertEqual(vidclip.quote(words, 0, 2), "oui non si")
+
+    def test_quote_keeps_a_word_said_twice(self):
+        words = load({"events": [{"tStartMs": 0, "dDurationMs": 1000, "segs": [{"utf8": "non non"}]}]})
+        self.assertEqual(vidclip.quote(words, 0, 1), "non non")
 
 
 class SpokenCode(unittest.TestCase):
@@ -163,6 +248,8 @@ class Cache(unittest.TestCase):
         def yt_dlp(*_, **__):
             if run.call_count > failures:
                 (self.cache / f"{VIDEO}.mkv").touch()
+                return subprocess.CompletedProcess([], 0)
+            return subprocess.CompletedProcess([], 1)
 
         with (
             mock.patch.object(vidclip.subprocess, "run", side_effect=yt_dlp) as run,
@@ -183,28 +270,41 @@ class Cache(unittest.TestCase):
         self.assertEqual(calls, 3)
 
 
-# Stand-ins: each appends its name to $CALLS, then writes the file vidclip expects.
+# Stand-ins: each appends its name and arguments to $CALLS, then writes the file vidclip expects.
+# yt-dlp also obeys the user's own configuration, $CONFIG, unless the arguments undo it.
 YT_DLP = """
 info = {"id": "abcdefghijk", "language": "fr", "automatic_captions": {"en": [], "fr": [], "fr-orig": []}}
 info.update(json.loads(os.environ["INFO"]))
-if "--dump-single-json" in args:
+config = [] if "--ignore-config" in args else os.environ["CONFIG"].split()
+if "--download-archive" in config and "--no-download-archive" not in args:
+    print("null")
+elif "--dump-single-json" in args:
     print(json.dumps(info))
 elif "--write-auto-subs" in args:
+    if "--convert-subs" in config and "--convert-subs" not in args:
+        sys.exit(1)
     code = args[args.index("--sub-langs") + 1]
     path = args[args.index("-o") + 1].replace("%(id)s", info["id"]).replace("%(ext)s", code + ".json3")
     open(path, "w").write(os.environ["CAPTIONS"])
 else:
-    open(args[args.index("-o") + 1].replace("%(ext)s", "mkv"), "w").close()
+    cut = "--sponsorblock-remove" in config and "--no-sponsorblock" not in args
+    path = args[args.index("-o") + 1].replace("%(ext)s", "opus" if "-x" in config else "mkv")
+    open(path, "w").write("cut" if cut else "whole")
 """
 MPV = """
 out = next(a.split("clip-out=")[1] for a in args if "clip-out=" in a)
 if os.environ["SAVE"]:
     open(out, "w").write(os.environ["SAVE"])
 """
+# When it fails or is interrupted, the real one leaves the beginning of the clip.
 FFMPEG = """
 if os.environ["FAIL"]:
+    open(args[-1], "w").write("beginning")
+    if os.environ["FAIL"] == "interrupted":
+        os.kill(os.getppid(), signal.SIGINT)
+        time.sleep(5)
     sys.exit(3)
-open(args[-1], "w").close()
+open(args[-1], "w").write(open(args[args.index("-i") + 1]).read())
 """
 
 
@@ -219,16 +319,27 @@ class EndToEnd(unittest.TestCase):
         self.home = Path(tmp.name)
         self.calls = self.home / "calls"
         self.clips = self.home / vidclip.CLIPS.relative_to(Path.home())
+        self.clips.mkdir(parents=True)
         (self.home / "bin").mkdir()
         for name, body in (("yt-dlp", YT_DLP), ("mpv", MPV), ("ffmpeg", FFMPEG)):
             path = self.home / "bin" / name
             path.write_text(
-                f"#!{sys.executable}\nimport json, os, sys\nargs = sys.argv[1:]\n"
-                f"open(os.environ['CALLS'], 'a').write('{name}\\n')\n{body}"
+                f"#!{sys.executable}\nimport json, os, signal, sys, time\nargs = sys.argv[1:]\n"
+                f"open(os.environ['CALLS'], 'a').write(json.dumps(['{name}', *args]) + '\\n')\n{body}"
             )
             path.chmod(0o755)
 
-    def vidclip(self, *args, save="1.0 2.5", answer="", fail="", **info):
+    def called(self, name):
+        """The arguments of each call of this tool in the last run."""
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        return [args for tool, *args in calls if tool == name]
+
+    def configure(self, text):
+        path = self.home / ".config/vidclip/config"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def vidclip(self, *args, save="1.0 2.5", answer="", fail="", config="", **info):
         self.calls.write_text("")
         env = {
             "HOME": str(self.home),
@@ -237,6 +348,7 @@ class EndToEnd(unittest.TestCase):
             "SAVE": save,
             "INFO": json.dumps(info),
             "FAIL": fail,
+            "CONFIG": config,
             **COVERAGE,
             "CAPTIONS": os.environ.get("CAPTIONS")
             or json.dumps(captions((1000, "bonjour tout le monde"), (4000, "au revoir"))),
@@ -248,6 +360,8 @@ class EndToEnd(unittest.TestCase):
             capture_output=True,
             text=True,
             encoding="utf-8",
+            # A shell makes its background jobs ignore Ctrl-C, which one test needs
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
         )
 
     def test_saves_a_clip_and_its_entry(self):
@@ -263,11 +377,12 @@ class EndToEnd(unittest.TestCase):
         self.vidclip(URL, "bonjour", "au revoir")
         result = self.vidclip(URL, "bonjour", "au revoir")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.calls.read_text().split(), ["mpv", "ffmpeg"])
+        self.assertEqual([len(self.called(tool)) for tool in ("yt-dlp", "mpv", "ffmpeg")], [0, 1, 1])
         self.assertEqual(len(list(self.clips.glob("*.mp4"))), 2)
 
     def test_name_and_folder(self):
         folder = self.home / "else where"
+        folder.mkdir()
         self.vidclip(URL, "bonjour", "--name", "Très drôle !", "--dir", str(folder))
         self.assertTrue((folder / "tres-drole.mp4").exists())
 
@@ -292,9 +407,104 @@ class EndToEnd(unittest.TestCase):
     def test_playlist(self):
         self.assertIn("That is a playlist", self.vidclip(URL, "bonjour", _type="playlist").stderr)
 
-    def test_failed_encoding_is_not_in_the_library(self):
+    def test_failed_encoding_leaves_nothing(self):
         self.assertIn("ffmpeg failed (exit code 3)", self.vidclip(URL, "bonjour", fail="1").stderr)
         self.assertEqual(list(self.clips.iterdir()), [])
+
+    def test_interrupted_encoding_leaves_nothing(self):
+        self.assertIn("Cancelled.", self.vidclip(URL, "bonjour", fail="interrupted").stderr)
+        self.assertEqual(list(self.clips.iterdir()), [])
+
+    def test_yt_dlp_configuration_of_the_user(self):
+        for config in (
+            "--sponsorblock-remove all",  # would shift the video, not the captions
+            "--download-archive seen.txt",
+            "--convert-subs srt",
+            "-x",
+        ):
+            with self.subTest(config):
+                self.vidclip("--clear-cache")
+                result = self.vidclip(URL, "bonjour", "--name=clip", config=config)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                clip = self.clips / json.loads((self.clips / "library.jsonl").read_text().splitlines()[-1])["file"]
+                self.assertEqual(clip.read_text(), "whole")
+
+    def test_download_is_one_small_sdr_video(self):
+        self.vidclip(URL, "bonjour")
+        args = self.called("yt-dlp")[-1]
+        self.assertIn("--no-playlist", args)
+        self.assertEqual(args[args.index("-S") + 1], "res:480,hdr:SDR")
+
+    def test_loop_has_a_margin_on_both_sides(self):
+        self.vidclip(URL, "tout")  # said from 1.5 to 2 s
+        (args,) = self.called("mpv")
+        for option in ("--no-config", "--keep-open=yes", "--start=1.200", "--ab-loop-a=1.200", "--ab-loop-b=2.800"):
+            self.assertIn(option, args)
+
+    def test_last_word_ends_at_most_800_ms_after_it_starts(self):
+        self.assertIn("0:01.0 -> 0:03.3", self.vidclip(URL, "bonjour tout le monde").stdout)
+
+    def test_name_in_another_alphabet(self):
+        self.vidclip(URL, "bonjour", "--name", "Мой клип")
+        self.vidclip(URL, "bonjour", "--name", "日本語 クリップ")
+        names = {unicodedata.normalize("NFC", p.name) for p in self.clips.glob("*.mp4")}
+        self.assertEqual(names, {"мой-клип.mp4", "日本語-クリップ.mp4"})
+
+    def test_missing_folder_stops_before_the_download(self):
+        for args in ((), ("--dir", str(self.home / "nowhere"))):
+            with self.subTest(args):
+                self.clips.exists() and self.clips.rmdir()
+                result = self.vidclip(URL, "bonjour", *args)
+                self.assertIn("does not exist", result.stderr)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.calls.read_text(), "")
+                self.assertFalse(self.clips.exists() or (self.home / "nowhere").exists())
+
+    def test_folder_that_cannot_be_written_stops_before_the_download(self):
+        path = self.home / "file"
+        path.touch()
+        result = self.vidclip(URL, "bonjour", "--dir", str(path))
+        self.assertIn("Cannot write", result.stderr)
+        self.assertEqual(self.calls.read_text(), "")
+
+    def test_home_in_the_folder(self):
+        (self.home / "mine").mkdir()
+        self.vidclip(URL, "bonjour", "--dir=~/mine")
+        self.assertTrue((self.home / "mine/bonjour.mp4").exists())
+
+    def test_configuration_file(self):
+        (self.home / "Vidéos").mkdir()
+        self.configure("# mine\n\ndir = ~/Vidéos\nlang=en\nmax = 2\n")
+        self.assertEqual(self.vidclip(URL, "bonjour").returncode, 0)
+        self.assertTrue((self.home / "Vidéos/bonjour.mp4").exists())
+        self.assertEqual([p.name for p in self.home.rglob("*.json3")], [f"{VIDEO}.en.json3"])
+        self.assertIn("not found", self.vidclip(URL, "bonjour", "au revoir").stderr)
+        # The command line wins
+        self.assertEqual(self.vidclip(URL, "bonjour", "au revoir", "--max", "60").returncode, 0)
+
+    def test_mistakes_in_the_configuration_file(self):
+        for text, message in (("dri = ~/x", "config:1"), ("\ndir", "config:2"), ("max = long", "--max")):
+            with self.subTest(text):
+                self.configure(text)
+                result = self.vidclip(URL, "bonjour")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_says_when_the_only_match_is_not_exact(self):
+        self.assertIn('84%: "au revoir"', self.vidclip(URL, "au devoirs").stdout)
+        self.assertNotIn("%", self.vidclip(URL, "au revoir").stdout)
+
+    def test_says_when_the_list_of_matches_is_cut(self):
+        for count, hidden in ((20, None), (23, "3 more")):
+            with self.subTest(count):
+                many = json.dumps(captions(*[(5000 * i, "bonjour") for i in range(count)]))
+                self.vidclip("--clear-cache")
+                with mock.patch.dict("os.environ", CAPTIONS=many):
+                    out = self.vidclip(URL, "bonjour", answer="20\n").stdout
+                self.assertIn("20. ", out)
+                self.assertNotIn("21. ", out)
+                self.assertIn(hidden, out) if hidden else self.assertNotIn("more", out)
 
     def test_version(self):
         self.assertEqual(self.vidclip("--version").stdout, f"vidclip {vidclip.__version__}\n")

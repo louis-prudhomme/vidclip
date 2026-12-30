@@ -21,6 +21,9 @@ sudo apt install yt-dlp ffmpeg mpv     # Debian, Ubuntu
 
 - yt-dlp has to be recent, and the one of a Linux distribution is often too old for YouTube.
   If downloads fail, [install the latest](https://github.com/yt-dlp/yt-dlp/wiki/Installation).
+  For YouTube it also needs a
+  [JavaScript runtime](https://github.com/yt-dlp/yt-dlp/wiki/EJS), preferably Deno, which
+  Homebrew installs with it but Debian and Ubuntu do not.
 - ffmpeg needs the `libx264` encoder, which Fedora's own `ffmpeg-free` lacks.
 - mpv must not be a Flatpak or a Snap, which cannot read vidclip's files.
 
@@ -36,8 +39,20 @@ where you like, and link `vidclip` from a folder of your `PATH`. `vidclip.lua` h
 next to it:
 
 ```sh
-ln -s "$PWD/vidclip" ~/.local/bin/vidclip
+ln -s "$PWD/vidclip" "$(brew --prefix)/bin/"                            # macOS
+mkdir -p ~/.local/bin && ln -s "$PWD/vidclip" ~/.local/bin/             # Linux
 ```
+
+On Debian and Ubuntu, `~/.local/bin` is in the `PATH` from the next login after it is created.
+
+Last, create the folder where clips are saved. vidclip never does, and stops if it is missing:
+
+```sh
+mkdir -p ~/Movies/reactions     # macOS
+mkdir -p ~/Videos/reactions     # Linux
+```
+
+For another folder, see [Configuration](#configuration).
 
 ## Use
 
@@ -46,8 +61,8 @@ vidclip "<url>" "<words>"                        # one line
 vidclip "<url>" "<first words>" "<last words>"   # a passage spanning several lines
 ```
 
-Accents, case and small differences are ignored. If the words are said more than once,
-vidclip lists the matches and asks which one you want.
+Accents, case, small differences and sounds such as `[Music]` are ignored. If the words are
+said more than once, vidclip lists the 20 best matches and asks which one you want.
 
 mpv then loops the passage:
 
@@ -64,8 +79,22 @@ mpv then loops the passage:
 | `--lang fr` | Language of the captions. Default: the one spoken in the video. |
 | `--name "my clip"` | File name. Default: what is said. |
 | `--max 120` | Longest passage, in seconds. |
-| `--dir <folder>` | Where clips are saved. Default: `~/Movies/reactions` on macOS, `~/Videos/reactions` on Linux. |
+| `--dir <folder>` | Where clips are saved. It has to exist. Default: `~/Movies/reactions` on macOS, `~/Videos/reactions` on Linux. |
 | `--clear-cache` | Delete the downloaded videos and captions, not the clips. |
+
+## Configuration
+
+`~/.config/vidclip/config` (or `$XDG_CONFIG_HOME/vidclip/config`), on macOS and on Linux,
+changes the defaults of these three options:
+
+```ini
+dir = ~/Vidéos/reactions
+lang = fr
+max = 300
+```
+
+yt-dlp also reads its own configuration, for instance for cookies or a proxy. vidclip undoes
+what would break its clips, such as `--sponsorblock-remove`. mpv's configuration is not read.
 
 ## Files
 
