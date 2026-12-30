@@ -1,0 +1,30 @@
+# check.yml: lint and tests, on every push to a branch, and before a release (release.yml).
+name: check
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # ruff, at the version pinned in mise.toml
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+
+      - name: Lint
+        run: ruff check . vidclip
+
+      - name: Test on the oldest Python supported
+        run: mise exec python@3.9 -- python -m unittest discover tests
+
+      - name: Test on the latest Python
+        run: mise exec python@latest -- python -m unittest discover tests

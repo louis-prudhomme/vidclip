@@ -1,0 +1,7 @@
+# The python3 of macOS's Command Line Tools
+target-version = "py39"
+line-length = 120
+
+[lint]
+# subprocess.run without check=: the callers read the return code themselves
+ignore = ["PLW1510"]

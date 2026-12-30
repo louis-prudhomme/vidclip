@@ -1,0 +1,34 @@
+# release.yml: publish a pushed version tag (v1.2.3) as a GitHub release.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    uses: ./.github/workflows/check.yml
+
+  release:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # to create the release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: The tag is the script's version
+        run: test "vidclip ${GITHUB_REF_NAME#v}" = "$(./vidclip --version)"
+
+      # An archive with the script at its root, which mise finds without any option
+      - name: Pack
+        run: tar -czf vidclip.tar.gz vidclip LICENSE
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" vidclip.tar.gz --verify-tag --generate-notes

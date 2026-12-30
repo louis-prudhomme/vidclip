@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""vidclip: cut a clip out of a YouTube video by what is said in it.
+
+    vidclip "<url>" "<first words>"                  one line
+    vidclip "<url>" "<first words>" "<last words>"   a passage spanning several lines
+    vidclip --clear-cache                            delete the downloaded videos
+
+The words are looked up in YouTube's automatic captions, ignoring accents and small
+differences. mpv then loops the passage, to adjust both ends before saving it.
+Clips are 480px-wide MP4s in ~/Movies/reactions, which library.jsonl indexes (quote,
+URL and times). Nothing is ever overwritten.
+
+Videos and captions are kept in a cache until no clip has used them for 30 days, so
+cutting another clip out of the same video downloads nothing.
+"""
+
+import argparse
+import difflib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+from pathlib import Path
+
+__version__ = "1.0.0"
+
+if sys.platform == "darwin":
+    CACHE = Path.home() / "Library/Caches/vidclip"
+else:
+    CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "vidclip"
+CACHE_DAYS = 30
+
+# mpv script: the keys that move the ends of the loop, and Enter to save them.
+LUA = r"""
+local out = mp.get_opt("clip-out")
+local function show()
+  local a, b = mp.get_property_number("ab-loop-a"), mp.get_property_number("ab-loop-b")
+  mp.osd_message(string.format(
+    "%.1fs -> %.1fs  (%.1fs)\nLeft/Right: move start   Down/Up: move end\ni / o: start / end here   Enter: save   q: cancel",
+    a, b, b - a), 6)
+end
+local function set(which, t)
+  local a, b = mp.get_property_number("ab-loop-a"), mp.get_property_number("ab-loop-b")
+  t = math.max(0, math.min(t, mp.get_property_number("duration") or t))
+  if which == "a" then a = t else b = t end
+  if b - a < 0.2 then return end
+  mp.set_property_number("ab-loop-" .. which, t)
+  -- replay the edge that just moved
+  mp.commandv("seek", which == "a" and a or math.max(a, b - 1), "absolute+exact")
+  show()
+end
+local function nudge(which, d)
+  return function() set(which, mp.get_property_number("ab-loop-" .. which) + d) end
+end
+local function here(which)
+  return function() set(which, mp.get_property_number("time-pos")) end
+end
+local rep = {repeatable = true}
+mp.add_forced_key_binding("LEFT",  "a-", nudge("a", -0.1), rep)
+mp.add_forced_key_binding("RIGHT", "a+", nudge("a",  0.1), rep)
+mp.add_forced_key_binding("DOWN",  "b-", nudge("b", -0.1), rep)
+mp.add_forced_key_binding("UP",    "b+", nudge("b",  0.1), rep)
+mp.add_forced_key_binding("i", "a-here", here("a"))
+mp.add_forced_key_binding("o", "b-here", here("b"))
+mp.add_forced_key_binding("ENTER", "save", function()
+  local f = assert(io.open(out, "w"))
+  f:write(mp.get_property_number("ab-loop-a"), " ", mp.get_property_number("ab-loop-b"))
+  f:close()
+  mp.command("quit")
+end)
+mp.register_event("file-loaded", show)
+"""
+
+
+def run(*cmd, **kw):
+    try:
+        return subprocess.run([str(c) for c in cmd], check=True, **kw)
+    except subprocess.CalledProcessError as e:
+        sys.exit(f"{cmd[0]} failed (exit code {e.returncode})")
+
+
+def tokens(text):
+    """Lowercase words without accents, so "J'ai été" matches "j ai ete"."""
+    text = text.lower().replace("œ", "oe").replace("æ", "ae")
+    text = unicodedata.normalize("NFD", text)
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return re.findall(r"[a-z0-9]+", text)
+
+
+def stamp(t):
+    return f"{int(t // 60)}:{t % 60:04.1f}"
+
+
+def load_words(path):
+    """Flatten json3 captions into one stream of (time, token, original)."""
+    words = []
+    for ev in json.loads(path.read_text(encoding="utf-8")).get("events", []):
+        segs = ev.get("segs")
+        if not segs or ev.get("aAppend"):
+            continue
+        for i, seg in enumerate(segs):
+            text = seg.get("utf8", "")
+            start = ev.get("tStartMs", 0) + seg.get("tOffsetMs", 0)
+            # Automatic captions hold one word per segment. If a segment holds more,
+            # spread its words over the time available.
+            if i + 1 < len(segs) and "tOffsetMs" in segs[i + 1]:
+                end = ev.get("tStartMs", 0) + segs[i + 1]["tOffsetMs"]
+            else:
+                end = ev.get("tStartMs", 0) + ev.get("dDurationMs", 0)
+            pairs = [(tok, raw) for raw in text.split() for tok in tokens(raw)]
+            step = max(0, end - start) / len(pairs) if len(pairs) > 2 else 0
+            for k, (tok, raw) in enumerate(pairs):
+                words.append(((start + k * step) / 1000, tok, raw))
+    words.sort(key=lambda w: w[0])
+    return words
+
+
+def search(words, phrase, lo=0, hi=None, limit=8):
+    """Fuzzy matches of phrase, best first: (score, first index, last index)."""
+    want = tokens(phrase)
+    if not want:
+        sys.exit("Give at least one word to look for.")
+    n, target = len(want), " ".join(want)
+    hi = len(words) if hi is None else hi
+    sm = difflib.SequenceMatcher(autojunk=False)
+    sm.set_seq2(target)
+    found = []
+    for i in range(lo, hi - n + 1):
+        sm.set_seq1(" ".join(w[1] for w in words[i:i + n]))
+        if sm.real_quick_ratio() >= 0.7 and sm.quick_ratio() >= 0.7:
+            score = sm.ratio()
+            if score >= 0.7:
+                found.append((score, i, i + n - 1))
+    found.sort(key=lambda m: (-m[0], m[1]))
+    kept = []
+    for m in found:
+        if all(abs(m[1] - k[1]) >= n for k in kept):
+            kept.append(m)
+    return kept[:limit]
+
+
+def quote(words, i, j):
+    out, prev = [], None
+    for t, _, raw in words[max(0, i):j + 1]:
+        if (t, raw) != prev:  # "j'ai" is two tokens but one written word
+            out.append(raw)
+        prev = (t, raw)
+    return " ".join(out)
+
+
+def choose(words, matches, phrase):
+    if not matches:
+        sys.exit(f'"{phrase}" not found. Try fewer words, or other words nearby.')
+    if len(matches) == 1:
+        return matches[0]
+    for k, (score, i, j) in enumerate(matches, 1):
+        print(f"{k:2}. {stamp(words[i][0]):>7}  {score:4.0%}  ...{quote(words, i - 5, j + 5)}...")
+    answer = input("Which one? [1] ").strip() or "1"
+    if not answer.isdigit() or not 1 <= int(answer) <= len(matches):
+        sys.exit("Cancelled.")
+    return matches[int(answer) - 1]
+
+
+def cached(cache, vid, suffixes):
+    """First of these files the cache has for the video, marked as just used."""
+    for suffix in suffixes:
+        path = cache / f"{vid}.{suffix}"
+        if path.exists():
+            os.utime(path)
+            return path
+    return None
+
+
+def prune(cache):
+    """Delete what no clip has used for CACHE_DAYS, unfinished downloads included."""
+    for path in cache.iterdir():
+        if path.is_file() and path.stat().st_mtime < time.time() - CACHE_DAYS * 86400:
+            path.unlink()
+
+
+class ClearCache(argparse.Action):
+    """--clear-cache: like --help, does its job and exits, without the other arguments."""
+
+    def __call__(self, *_):
+        files = [p for p in CACHE.iterdir() if p.is_file()] if CACHE.is_dir() else []
+        size = sum(p.stat().st_size for p in files)
+        for path in files:
+            path.unlink()
+        print(f"Cache cleared: {size / 1e6:.0f} MB freed. Saved clips are untouched.")
+        sys.exit()
+
+
+def spoken_code(info):
+    """Code of the captions of what is said, not of a translation; None if unclear."""
+    available = info.get("automatic_captions") or {}
+    language = info.get("language")
+    originals = [c for c in available if c.endswith("-orig")]
+    if f"{language}-orig" in originals:
+        return f"{language}-orig"
+    if len(originals) == 1:
+        return originals[0]
+    return language if language in available else None
+
+
+def get_captions(url, lang, cache):
+    """The video's id, and the path of its automatic captions (lang None: as spoken)."""
+    # "fr-orig" is what was said, "fr" may be a translation.
+    codes = (f"{lang}-orig", lang) if lang else ()
+    known = re.search(r"(?:youtu\.be/|youtube\.com/(?:watch\?(?:.*&)?v=|shorts/|live/))([\w-]{11})(?![\w-])", url)
+    if known:
+        names = [f"{c}.json3" for c in codes]
+        if not lang:
+            found = sorted(cache.glob(f"{known[1]}.*-orig.json3"))
+            # Several: only the video's information tells which one is spoken.
+            names = [found[0].name[len(known[1]) + 1:]] if len(found) == 1 else []
+        path = cached(cache, known[1], names)
+        if path:
+            return known[1], path
+
+    out = run("yt-dlp", "--no-playlist", "--flat-playlist", "--dump-single-json", "--", url,
+              stdout=subprocess.PIPE, text=True).stdout
+    info = json.loads(out)
+    if info.get("_type") == "playlist":
+        sys.exit("That is a playlist: give the URL of one video.")
+    available = info.get("automatic_captions") or {}
+    if not available:
+        sys.exit("This video has no automatic captions.")
+    code = next((c for c in codes if c in available), None) if lang else spoken_code(info)
+    if not code:
+        spoken = [c[:-len("-orig")] for c in available if c.endswith("-orig")]
+        # Without originals, a long list is every language YouTube translates to.
+        choices = spoken or (list(available) if len(available) <= 5 else [])
+        hint = f" Try --lang {' or '.join(choices)}." if choices else ""
+        if lang:
+            sys.exit(f"No automatic '{lang}' captions on this video.{hint}")
+        sys.exit(f"Cannot tell which language is spoken.{hint or ' Give it with --lang.'}")
+    # Only one language, as YouTube soon answers "429 Too Many Requests" for captions,
+    # and from the information already here, not to ask for it again.
+    run("yt-dlp", "--quiet", "--load-info-json", "-", "--skip-download", "--write-auto-subs",
+        "--sub-langs", code, "--sub-format", "json3", "-o", cache / "%(id)s.%(ext)s",
+        input=out, text=True)
+    path = cached(cache, info["id"], [f"{code}.json3"])
+    return (info["id"], path) if path else sys.exit("yt-dlp did not save the captions. Try again later.")
+
+
+def get_video(url, vid, cache):
+    """Path of the whole video. Faster than one passage of it, which has to be re-encoded."""
+    # mkv holds any pair of streams; a video that comes as one file keeps its format.
+    suffixes = ("mkv", "mp4", "webm")
+    path = cached(cache, vid, suffixes)
+    # YouTube now and then answers "403 Forbidden" for a video it serves a moment
+    # later. Each attempt asks for new links, so a few of them are enough.
+    for attempt in range(3):
+        if path:
+            return path
+        print("Trying again..." if attempt else "Downloading the video...", flush=True)
+        time.sleep(2 * attempt)
+        # 480p is enough for clips 480px wide.
+        subprocess.run(["yt-dlp", "--quiet", "--progress", "--no-warnings", "--no-playlist",
+                        "-S", "res:480", "--merge-output-format", "mkv",
+                        "-o", str(cache / f"{vid}.%(ext)s"), "--", url])
+        path = cached(cache, vid, suffixes)
+    return path or sys.exit("Could not download the video. Try later, or update yt-dlp.")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="vidclip", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("url")
+    ap.add_argument("start", help="first words of the passage")
+    ap.add_argument("end", nargs="?", help="last words, if it spans several lines")
+    ap.add_argument("--lang", help="caption language, such as fr (default: the one spoken)")
+    ap.add_argument("--name", help="file name (default: what is said)")
+    ap.add_argument("--max", type=float, default=120, help="longest passage in seconds (default: 120)")
+    ap.add_argument("--dir", type=Path, default=Path.home() / "Movies" / "reactions",
+                    help="where clips are saved (default: ~/Movies/reactions)")
+    ap.add_argument("--clear-cache", action=ClearCache, nargs=0,
+                    help="delete the downloaded videos and captions, not the clips, and exit")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    a = ap.parse_args()
+
+    missing = [tool for tool in ("yt-dlp", "ffmpeg", "mpv") if not shutil.which(tool)]
+    if missing:
+        sys.exit(f"Not installed: {', '.join(missing)}. With Homebrew: brew install {' '.join(missing)}")
+
+    a.dir.mkdir(parents=True, exist_ok=True)
+    CACHE.mkdir(parents=True, exist_ok=True)
+    prune(CACHE)
+    vid, captions = get_captions(a.url, a.lang, CACHE)
+    words = load_words(captions)
+
+    _, first, last = choose(words, search(words, a.start), a.start)
+    if a.end:
+        limit = words[first][0] + a.max
+        hi = next((k for k, w in enumerate(words) if w[0] > limit), len(words))
+        _, _, last = choose(words, search(words, a.end, first, hi), a.end)
+
+    said = quote(words, first, last)
+    begin = words[first][0]
+    after = words[last + 1][0] if last + 1 < len(words) else words[last][0] + 0.8
+    finish = words[last][0] + min(max(after - words[last][0], 0.3), 0.8)
+    print(f"{stamp(begin)} -> {stamp(finish)}  {said}")
+
+    video = get_video(a.url, vid, CACHE)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        script, chosen = tmp / "clip.lua", tmp / "chosen.txt"
+        script.write_text(LUA)
+        t0 = max(0, begin - 0.3)
+        run("mpv", "--no-config", "--keep-open=yes", "--force-window=yes", f"--script={script}",
+            f"--script-opts=clip-out={chosen}", f"--start={t0:.3f}", f"--ab-loop-a={t0:.3f}",
+            f"--ab-loop-b={finish + 0.8:.3f}", video)
+        if not chosen.exists():
+            sys.exit("Cancelled, nothing saved.")
+        x, y = map(float, chosen.read_text().split())
+
+        base = "-".join(tokens(a.name or said))[:60].strip("-") or vid
+        out, n = a.dir / f"{base}.mp4", 2
+        while out.exists():
+            out, n = a.dir / f"{base}-{n}.mp4", n + 1
+        run("ffmpeg", "-nostdin", "-v", "error", "-ss", f"{x:.3f}", "-to", f"{y:.3f}", "-i", video,
+            "-vf", "scale=480:-2", "-c:v", "libx264", "-crf", "23", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-movflags", "+faststart", out)
+
+    with open(a.dir / "library.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps({"file": out.name, "quote": said, "url": a.url,
+                            "start": round(x, 2), "end": round(y, 2)},
+                           ensure_ascii=False) + "\n")
+    print(f"Saved {out}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("\nCancelled.")

@@ -1,0 +1,3 @@
+# Tools to work on vidclip, not to run it
+[tools]
+ruff = "0.17.8"
