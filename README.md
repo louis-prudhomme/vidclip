@@ -62,7 +62,8 @@ vidclip "<url>" "<first words>" "<last words>"   # a passage spanning several li
 ```
 
 Accents, case, small differences and sounds such as `[Music]` are ignored. If the words are
-said more than once, vidclip lists the 20 best matches and asks which one you want.
+said more than once, or only something close to them is, vidclip lists the 20 best matches
+and asks which one you want. A single exact match is taken at once.
 
 mpv then loops the passage:
 
@@ -76,8 +77,8 @@ mpv then loops the passage:
 
 | Option | Effect |
 |---|---|
-| `--lang fr` | Language of the captions. Default: the one spoken in the video. |
-| `--name "my clip"` | File name. Default: what is said. |
+| `--lang fr` | Language of the captions. Default: the one spoken in the video, also with `--lang ""`. In another language, they are YouTube's translation. |
+| `--name "my clip"` | File name. Default: what is said in the clip. |
 | `--max 120` | Longest passage, in seconds. |
 | `--dir <folder>` | Where clips are saved. It has to exist. Default: `~/Movies/reactions` on macOS, `~/Videos/reactions` on Linux. |
 | `--clear-cache` | Delete the downloaded videos and captions, not the clips. |
@@ -100,6 +101,7 @@ what would break its clips, such as `--sponsorblock-remove`. mpv's configuration
 
 - **Clips** are 480 px wide. An existing clip is never overwritten: the new one gets a number.
 - **`library.jsonl`**, next to the clips, has one line per clip: file, quote, URL, start and end.
+  The quote follows the ends you choose.
 - **Downloads** are kept until no clip has used them for 30 days, so the next clip of the
   same video starts at once. They are in `~/Library/Caches/vidclip` on macOS, and in
   `~/.cache/vidclip` (or `$XDG_CACHE_HOME/vidclip`) on Linux.

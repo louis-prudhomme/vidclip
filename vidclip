@@ -176,6 +176,29 @@ def quote(words, i, j):
     return joined({number: raw for _, _, raw, number in words[max(0, i) : j + 1]}.values())
 
 
+def word_end(words, k):
+    """When word k stops being heard: as the next one starts, but 0.3 to 0.8 s after its own start."""
+    start = words[k][0]
+    after = words[k + 1][0] if k + 1 < len(words) else start + 0.8
+    return start + min(max(after - start, 0.3), 0.8)
+
+
+def heard(words, first, last, loop, kept):
+    """What is said between the ends that were kept, given the words found and the loop proposed.
+
+    The loop has a margin, where neighbouring words may be heard: they only count once
+    an end is moved outwards.
+    """
+    (a, b), (x, y) = loop, kept
+    lo = 0 if x < a - 0.01 else first
+    hi = len(words) - 1 if y > b + 0.01 else last
+    spans = [(k, words[k][0], word_end(words, k)) for k in range(lo, hi + 1)]
+    # Words at least half heard or, in a very short clip, the ones it is a part of
+    inside = [k for k, start, end in spans if x <= (start + end) / 2 <= y]
+    inside = inside or [k for k, start, end in spans if start < y and end > x]
+    return quote(words, inside[0], inside[-1]) if inside else ""
+
+
 def choose(words, matches, phrase):
     if not matches:
         sys.exit(f'"{phrase}" not found. Try fewer words, or other words nearby.')
@@ -184,6 +207,8 @@ def choose(words, matches, phrase):
         if score < 1:
             print(f'Closest match, {score:.0%}: "{quote(words, i, j)}"')
         return matches[0]
+    if matches[0][0] == 1 and matches[1][0] < 1:
+        return matches[0]  # the only one with these very words
     shown = matches[:SHOWN]
     for k, (score, i, j) in enumerate(shown, 1):
         print(f"{k:2}. {stamp(words[i][0]):>7}  {score:4.0%}  ...{quote(words, i - 5, j + 5)}...")
@@ -237,8 +262,8 @@ def spoken_code(info):
 
 
 def get_captions(url, lang, cache):
-    """The video's id, and the path of its automatic captions (lang None: as spoken)."""
-    # "fr-orig" is what was said, "fr" may be a translation.
+    """The video's id, and the path of its automatic captions (no lang: as spoken)."""
+    # "fr-orig" is what was said, "fr" may be a translation. In the cache too, see below.
     codes = (f"{lang}-orig", lang) if lang else ()
     known = re.search(r"(?:youtu\.be/|youtube\.com/(?:watch\?(?:.*&)?v=|shorts/|live/))([\w-]{11})(?![\w-])", url)
     if known:
@@ -288,7 +313,12 @@ def get_captions(url, lang, cache):
         text=True,
     )
     path = cached(cache, info["id"], [f"{code}.json3"])
-    return (info["id"], path) if path else sys.exit("yt-dlp did not save the captions. Try again later.")
+    if not path:
+        sys.exit("yt-dlp did not save the captions. Try again later.")
+    if code == spoken_code(info) and not code.endswith("-orig"):
+        # YouTube does not always name them so. The next clip has only this name to go by.
+        path = path.replace(cache / f"{info['id']}.{code}-orig.json3")
+    return info["id"], path
 
 
 def get_video(url, vid, cache):
@@ -411,6 +441,12 @@ def main():
     CACHE.mkdir(parents=True, exist_ok=True)
     prune(CACHE)
     vid, captions = get_captions(a.url, a.lang, CACHE)
+    if not captions.stem.endswith("-orig"):
+        print(
+            f"Warning: the '{a.lang}' captions may be a translation, not what is said. "
+            'For the language spoken, use --lang "".',
+            file=sys.stderr,
+        )
     words = load_words(captions)
 
     _, first, last = choose(words, search(words, a.start), a.start)
@@ -419,17 +455,15 @@ def main():
         hi = next((k for k, w in enumerate(words) if w[0] > limit), len(words))
         _, _, last = choose(words, search(words, a.end, first, hi), a.end)
 
-    said = quote(words, first, last)
     begin = words[first][0]
-    after = words[last + 1][0] if last + 1 < len(words) else words[last][0] + 0.8
-    finish = words[last][0] + min(max(after - words[last][0], 0.3), 0.8)
-    print(f"{stamp(begin)} -> {stamp(finish)}  {said}")
+    finish = word_end(words, last)
+    print(f"{stamp(begin)} -> {stamp(finish)}  {quote(words, first, last)}")
 
     video = get_video(a.url, vid, CACHE)
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         chosen = tmp / "chosen.txt"
-        t0 = max(0, begin - 0.3)
+        loop = max(0, begin - 0.3), finish + 0.8
         run(
             "mpv",
             "--no-config",
@@ -437,15 +471,18 @@ def main():
             "--force-window=yes",
             f"--script={LUA}",
             f"--script-opts=clip-out={chosen}",
-            f"--start={t0:.3f}",
-            f"--ab-loop-a={t0:.3f}",
-            f"--ab-loop-b={finish + 0.8:.3f}",
+            f"--start={loop[0]:.3f}",
+            f"--ab-loop-a={loop[0]:.3f}",
+            f"--ab-loop-b={loop[1]:.3f}",
             video,
         )
         if not chosen.exists():
             sys.exit("Cancelled, nothing saved.")
         x, y = map(float, chosen.read_text().split())
 
+    said = heard(words, first, last, loop, (x, y))
+    # Before ffmpeg, which may fail: the ends were chosen by hand
+    print(f"Saving {x:.2f} s -> {y:.2f} s  {said}", flush=True)
     base = plain(a.name or said).replace(" ", "-")[:60].strip("-") or vid
     # Next to the clips, to take its name only once complete
     with tempfile.TemporaryDirectory(dir=a.dir, prefix=".vidclip-") as tmp:
