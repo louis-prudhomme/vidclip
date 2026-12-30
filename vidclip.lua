@@ -1,0 +1,54 @@
+-- vidclip.lua: mpv script that vidclip loads: the keys that move the ends of the loop, and Enter to save them.
+local out = mp.get_opt("clip-out")
+local function show()
+  local a, b = mp.get_property_number("ab-loop-a"), mp.get_property_number("ab-loop-b")
+  mp.osd_message(
+    string.format(
+      "%.1fs -> %.1fs  (%.1fs)\nLeft/Right: move start   Down/Up: move end\ni / o: start / end here   Enter: save   q: cancel",
+      a,
+      b,
+      b - a
+    ),
+    6
+  )
+end
+local function set(which, t)
+  local a, b = mp.get_property_number("ab-loop-a"), mp.get_property_number("ab-loop-b")
+  t = math.max(0, math.min(t, mp.get_property_number("duration") or t))
+  if which == "a" then
+    a = t
+  else
+    b = t
+  end
+  if b - a < 0.2 then
+    return
+  end
+  mp.set_property_number("ab-loop-" .. which, t)
+  -- replay the edge that just moved
+  mp.commandv("seek", which == "a" and a or math.max(a, b - 1), "absolute+exact")
+  show()
+end
+local function nudge(which, d)
+  return function()
+    set(which, mp.get_property_number("ab-loop-" .. which) + d)
+  end
+end
+local function here(which)
+  return function()
+    set(which, mp.get_property_number("time-pos"))
+  end
+end
+local rep = { repeatable = true }
+mp.add_forced_key_binding("LEFT", "a-", nudge("a", -0.1), rep)
+mp.add_forced_key_binding("RIGHT", "a+", nudge("a", 0.1), rep)
+mp.add_forced_key_binding("DOWN", "b-", nudge("b", -0.1), rep)
+mp.add_forced_key_binding("UP", "b+", nudge("b", 0.1), rep)
+mp.add_forced_key_binding("i", "a-here", here("a"))
+mp.add_forced_key_binding("o", "b-here", here("b"))
+mp.add_forced_key_binding("ENTER", "save", function()
+  local f = assert(io.open(out, "w"))
+  f:write(mp.get_property_number("ab-loop-a"), " ", mp.get_property_number("ab-loop-b"))
+  f:close()
+  mp.command("quit")
+end)
+mp.register_event("file-loaded", show)

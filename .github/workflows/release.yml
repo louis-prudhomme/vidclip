@@ -24,9 +24,9 @@ jobs:
       - name: The tag is the script's version
         run: test "vidclip ${GITHUB_REF_NAME#v}" = "$(./vidclip --version)"
 
-      # An archive with the script at its root, which mise finds without any option
+      # An archive with the scripts at its root, which mise finds without any option
       - name: Pack
-        run: tar -czf vidclip.tar.gz vidclip LICENSE
+        run: tar -czf vidclip.tar.gz vidclip vidclip.lua LICENSE
 
       - name: Publish
         env:

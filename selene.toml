@@ -1,0 +1,2 @@
+# The globals of an mpv script are in mpv.yml
+std = "mpv"

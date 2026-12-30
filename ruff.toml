@@ -1,7 +1,10 @@
 # The python3 of macOS's Command Line Tools
 target-version = "py39"
 line-length = 120
+# It has no extension
+extend-include = ["vidclip"]
 
 [lint]
+extend-select = ["B", "I", "UP"]
 # subprocess.run without check=: the callers read the return code themselves
 ignore = ["PLW1510"]

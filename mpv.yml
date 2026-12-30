@@ -1,0 +1,6 @@
+---
+# mpv runs scripts with Lua 5.1 or 5.2, or LuaJIT, and gives them `mp`
+base: lua51
+globals:
+  mp:
+    any: true

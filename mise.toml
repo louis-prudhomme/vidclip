@@ -1,3 +1,17 @@
-# Tools to work on vidclip, not to run it
+# Tools and tasks to work on vidclip, not to run it
 [tools]
-ruff = "0.17.8"
+ruff = "0.17.8"                      # Python linter and formatter (ruff.toml)
+stylua = "2.7.0"                     # Lua formatter (stylua.toml)
+"aqua:Kampfkarren/selene" = "0.33.0" # Lua linter (selene.toml, mpv.yml)
+
+[tasks.lint]
+description = "Check the Python and Lua code, and their format"
+run = ["ruff check", "ruff format --check", "selene .", "stylua --check ."]
+
+[tasks.format]
+description = "Format the Python and Lua code"
+run = ["ruff check --select I --fix", "ruff format", "stylua ."]
+
+[tasks.test]
+description = "Run the tests"
+run = "python3 -m unittest discover tests"

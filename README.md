@@ -11,23 +11,33 @@ that you can adjust both ends, then saves it as an MP4.
 
 ## Install
 
-You need Python 3.9 or later, which has everything vidclip imports, and three programs:
+vidclip runs on macOS and Linux. It needs Python 3.9 or later, without any package, and
+three programs:
 
 ```sh
-brew install yt-dlp ffmpeg mpv
+brew install yt-dlp ffmpeg mpv         # macOS
+sudo apt install yt-dlp ffmpeg mpv     # Debian, Ubuntu
 ```
 
-vidclip itself is a single file. With [mise](https://mise.jdx.dev):
+- yt-dlp has to be recent, and the one of a Linux distribution is often too old for YouTube.
+  If downloads fail, [install the latest](https://github.com/yt-dlp/yt-dlp/wiki/Installation).
+- ffmpeg needs the `libx264` encoder, which Fedora's own `ffmpeg-free` lacks.
+- mpv must not be a Flatpak or a Snap, which cannot read vidclip's files.
+
+Then, with [mise](https://mise.jdx.dev):
 
 ```sh
 mise use --global github:louis-prudhomme/vidclip
 ```
 
 Or download `vidclip.tar.gz` from the
-[latest release](https://github.com/louis-prudhomme/vidclip/releases/latest) and put the
-`vidclip` it holds in a folder of your `PATH`.
+[latest release](https://github.com/louis-prudhomme/vidclip/releases/latest), unpack it
+where you like, and link `vidclip` from a folder of your `PATH`. `vidclip.lua` has to stay
+next to it:
 
-It is developed and used on macOS. The tests also run on Linux.
+```sh
+ln -s "$PWD/vidclip" ~/.local/bin/vidclip
+```
 
 ## Use
 
@@ -54,7 +64,7 @@ mpv then loops the passage:
 | `--lang fr` | Language of the captions. Default: the one spoken in the video. |
 | `--name "my clip"` | File name. Default: what is said. |
 | `--max 120` | Longest passage, in seconds. |
-| `--dir <folder>` | Where clips are saved. Default: `~/Movies/reactions`. |
+| `--dir <folder>` | Where clips are saved. Default: `~/Movies/reactions` on macOS, `~/Videos/reactions` on Linux. |
 | `--clear-cache` | Delete the downloaded videos and captions, not the clips. |
 
 ## Files
@@ -63,7 +73,7 @@ mpv then loops the passage:
 - **`library.jsonl`**, next to the clips, has one line per clip: file, quote, URL, start and end.
 - **Downloads** are kept until no clip has used them for 30 days, so the next clip of the
   same video starts at once. They are in `~/Library/Caches/vidclip` on macOS, and in
-  `~/.cache/vidclip` (or `$XDG_CACHE_HOME/vidclip`) elsewhere.
+  `~/.cache/vidclip` (or `$XDG_CACHE_HOME/vidclip`) on Linux.
 
 ## Limits
 
@@ -74,9 +84,13 @@ Only cut and share what you have the right to use.
 
 ## Develop
 
+`vidclip` is the Python script, and `vidclip.lua` the mpv script that moves the ends of the
+passage. With mise, which installs the linters and formatters (ruff, selene and stylua):
+
 ```sh
-python3 -m unittest discover tests   # no network, no yt-dlp, mpv or ffmpeg needed
-ruff check . vidclip                 # vidclip has no extension: name it
+mise run test     # without network; the tests of vidclip.lua need mpv and ffmpeg
+mise run lint
+mise run format
 ```
 
 To release, set `__version__` in `vidclip`, commit, then push the matching tag

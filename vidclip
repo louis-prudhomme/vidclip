@@ -7,8 +7,8 @@
 
 The words are looked up in YouTube's automatic captions, ignoring accents and small
 differences. mpv then loops the passage, to adjust both ends before saving it.
-Clips are 480px-wide MP4s in ~/Movies/reactions, which library.jsonl indexes (quote,
-URL and times). Nothing is ever overwritten.
+Clips are 480px-wide MP4s in ~/Movies/reactions (~/Videos/reactions on Linux), which
+library.jsonl indexes (quote, URL and times). Nothing is ever overwritten.
 
 Videos and captions are kept in a cache until no clip has used them for 30 days, so
 cutting another clip out of the same video downloads nothing.
@@ -31,50 +31,14 @@ __version__ = "1.0.0"
 
 if sys.platform == "darwin":
     CACHE = Path.home() / "Library/Caches/vidclip"
+    CLIPS = Path.home() / "Movies/reactions"
 else:
     CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "vidclip"
+    CLIPS = Path.home() / "Videos/reactions"
 CACHE_DAYS = 30
 
-# mpv script: the keys that move the ends of the loop, and Enter to save them.
-LUA = r"""
-local out = mp.get_opt("clip-out")
-local function show()
-  local a, b = mp.get_property_number("ab-loop-a"), mp.get_property_number("ab-loop-b")
-  mp.osd_message(string.format(
-    "%.1fs -> %.1fs  (%.1fs)\nLeft/Right: move start   Down/Up: move end\ni / o: start / end here   Enter: save   q: cancel",
-    a, b, b - a), 6)
-end
-local function set(which, t)
-  local a, b = mp.get_property_number("ab-loop-a"), mp.get_property_number("ab-loop-b")
-  t = math.max(0, math.min(t, mp.get_property_number("duration") or t))
-  if which == "a" then a = t else b = t end
-  if b - a < 0.2 then return end
-  mp.set_property_number("ab-loop-" .. which, t)
-  -- replay the edge that just moved
-  mp.commandv("seek", which == "a" and a or math.max(a, b - 1), "absolute+exact")
-  show()
-end
-local function nudge(which, d)
-  return function() set(which, mp.get_property_number("ab-loop-" .. which) + d) end
-end
-local function here(which)
-  return function() set(which, mp.get_property_number("time-pos")) end
-end
-local rep = {repeatable = true}
-mp.add_forced_key_binding("LEFT",  "a-", nudge("a", -0.1), rep)
-mp.add_forced_key_binding("RIGHT", "a+", nudge("a",  0.1), rep)
-mp.add_forced_key_binding("DOWN",  "b-", nudge("b", -0.1), rep)
-mp.add_forced_key_binding("UP",    "b+", nudge("b",  0.1), rep)
-mp.add_forced_key_binding("i", "a-here", here("a"))
-mp.add_forced_key_binding("o", "b-here", here("b"))
-mp.add_forced_key_binding("ENTER", "save", function()
-  local f = assert(io.open(out, "w"))
-  f:write(mp.get_property_number("ab-loop-a"), " ", mp.get_property_number("ab-loop-b"))
-  f:close()
-  mp.command("quit")
-end)
-mp.register_event("file-loaded", show)
-"""
+# mpv script, next to this file (resolved, as this one may be a link in a PATH folder)
+LUA = Path(__file__).resolve().parent / "vidclip.lua"
 
 
 def run(*cmd, **kw):
@@ -131,7 +95,7 @@ def search(words, phrase, lo=0, hi=None, limit=8):
     sm.set_seq2(target)
     found = []
     for i in range(lo, hi - n + 1):
-        sm.set_seq1(" ".join(w[1] for w in words[i:i + n]))
+        sm.set_seq1(" ".join(w[1] for w in words[i : i + n]))
         if sm.real_quick_ratio() >= 0.7 and sm.quick_ratio() >= 0.7:
             score = sm.ratio()
             if score >= 0.7:
@@ -146,7 +110,7 @@ def search(words, phrase, lo=0, hi=None, limit=8):
 
 def quote(words, i, j):
     out, prev = [], None
-    for t, _, raw in words[max(0, i):j + 1]:
+    for t, _, raw in words[max(0, i) : j + 1]:
         if (t, raw) != prev:  # "j'ai" is two tokens but one written word
             out.append(raw)
         prev = (t, raw)
@@ -217,13 +181,14 @@ def get_captions(url, lang, cache):
         if not lang:
             found = sorted(cache.glob(f"{known[1]}.*-orig.json3"))
             # Several: only the video's information tells which one is spoken.
-            names = [found[0].name[len(known[1]) + 1:]] if len(found) == 1 else []
+            names = [found[0].name[len(known[1]) + 1 :]] if len(found) == 1 else []
         path = cached(cache, known[1], names)
         if path:
             return known[1], path
 
-    out = run("yt-dlp", "--no-playlist", "--flat-playlist", "--dump-single-json", "--", url,
-              stdout=subprocess.PIPE, text=True).stdout
+    out = run(
+        "yt-dlp", "--no-playlist", "--flat-playlist", "--dump-single-json", "--", url, stdout=subprocess.PIPE, text=True
+    ).stdout
     info = json.loads(out)
     if info.get("_type") == "playlist":
         sys.exit("That is a playlist: give the URL of one video.")
@@ -232,7 +197,7 @@ def get_captions(url, lang, cache):
         sys.exit("This video has no automatic captions.")
     code = next((c for c in codes if c in available), None) if lang else spoken_code(info)
     if not code:
-        spoken = [c[:-len("-orig")] for c in available if c.endswith("-orig")]
+        spoken = [c[: -len("-orig")] for c in available if c.endswith("-orig")]
         # Without originals, a long list is every language YouTube translates to.
         choices = spoken or (list(available) if len(available) <= 5 else [])
         hint = f" Try --lang {' or '.join(choices)}." if choices else ""
@@ -241,9 +206,22 @@ def get_captions(url, lang, cache):
         sys.exit(f"Cannot tell which language is spoken.{hint or ' Give it with --lang.'}")
     # Only one language, as YouTube soon answers "429 Too Many Requests" for captions,
     # and from the information already here, not to ask for it again.
-    run("yt-dlp", "--quiet", "--load-info-json", "-", "--skip-download", "--write-auto-subs",
-        "--sub-langs", code, "--sub-format", "json3", "-o", cache / "%(id)s.%(ext)s",
-        input=out, text=True)
+    run(
+        "yt-dlp",
+        "--quiet",
+        "--load-info-json",
+        "-",
+        "--skip-download",
+        "--write-auto-subs",
+        "--sub-langs",
+        code,
+        "--sub-format",
+        "json3",
+        "-o",
+        cache / "%(id)s.%(ext)s",
+        input=out,
+        text=True,
+    )
     path = cached(cache, info["id"], [f"{code}.json3"])
     return (info["id"], path) if path else sys.exit("yt-dlp did not save the captions. Try again later.")
 
@@ -261,32 +239,53 @@ def get_video(url, vid, cache):
         print("Trying again..." if attempt else "Downloading the video...", flush=True)
         time.sleep(2 * attempt)
         # 480p is enough for clips 480px wide.
-        subprocess.run(["yt-dlp", "--quiet", "--progress", "--no-warnings", "--no-playlist",
-                        "-S", "res:480", "--merge-output-format", "mkv",
-                        "-o", str(cache / f"{vid}.%(ext)s"), "--", url])
+        subprocess.run(
+            [
+                "yt-dlp",
+                "--quiet",
+                "--progress",
+                "--no-warnings",
+                "--no-playlist",
+                "-S",
+                "res:480",
+                "--merge-output-format",
+                "mkv",
+                "-o",
+                str(cache / f"{vid}.%(ext)s"),
+                "--",
+                url,
+            ]
+        )
         path = cached(cache, vid, suffixes)
     return path or sys.exit("Could not download the video. Try later, or update yt-dlp.")
 
 
 def main():
-    ap = argparse.ArgumentParser(prog="vidclip", description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(
+        prog="vidclip", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     ap.add_argument("url")
     ap.add_argument("start", help="first words of the passage")
     ap.add_argument("end", nargs="?", help="last words, if it spans several lines")
     ap.add_argument("--lang", help="caption language, such as fr (default: the one spoken)")
     ap.add_argument("--name", help="file name (default: what is said)")
     ap.add_argument("--max", type=float, default=120, help="longest passage in seconds (default: 120)")
-    ap.add_argument("--dir", type=Path, default=Path.home() / "Movies" / "reactions",
-                    help="where clips are saved (default: ~/Movies/reactions)")
-    ap.add_argument("--clear-cache", action=ClearCache, nargs=0,
-                    help="delete the downloaded videos and captions, not the clips, and exit")
+    ap.add_argument(
+        "--dir", type=Path, default=CLIPS, help=f"where clips are saved (default: ~/{CLIPS.relative_to(Path.home())})"
+    )
+    ap.add_argument(
+        "--clear-cache",
+        action=ClearCache,
+        nargs=0,
+        help="delete the downloaded videos and captions, not the clips, and exit",
+    )
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     a = ap.parse_args()
 
     missing = [tool for tool in ("yt-dlp", "ffmpeg", "mpv") if not shutil.which(tool)]
     if missing:
-        sys.exit(f"Not installed: {', '.join(missing)}. With Homebrew: brew install {' '.join(missing)}")
+        how = f"Run: brew install {' '.join(missing)}" if sys.platform == "darwin" else "See your package manager."
+        sys.exit(f"Not installed: {', '.join(missing)}. {how}")
 
     a.dir.mkdir(parents=True, exist_ok=True)
     CACHE.mkdir(parents=True, exist_ok=True)
@@ -309,12 +308,20 @@ def main():
     video = get_video(a.url, vid, CACHE)
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
-        script, chosen = tmp / "clip.lua", tmp / "chosen.txt"
-        script.write_text(LUA)
+        chosen = tmp / "chosen.txt"
         t0 = max(0, begin - 0.3)
-        run("mpv", "--no-config", "--keep-open=yes", "--force-window=yes", f"--script={script}",
-            f"--script-opts=clip-out={chosen}", f"--start={t0:.3f}", f"--ab-loop-a={t0:.3f}",
-            f"--ab-loop-b={finish + 0.8:.3f}", video)
+        run(
+            "mpv",
+            "--no-config",
+            "--keep-open=yes",
+            "--force-window=yes",
+            f"--script={LUA}",
+            f"--script-opts=clip-out={chosen}",
+            f"--start={t0:.3f}",
+            f"--ab-loop-a={t0:.3f}",
+            f"--ab-loop-b={finish + 0.8:.3f}",
+            video,
+        )
         if not chosen.exists():
             sys.exit("Cancelled, nothing saved.")
         x, y = map(float, chosen.read_text().split())
@@ -323,14 +330,40 @@ def main():
         out, n = a.dir / f"{base}.mp4", 2
         while out.exists():
             out, n = a.dir / f"{base}-{n}.mp4", n + 1
-        run("ffmpeg", "-nostdin", "-v", "error", "-ss", f"{x:.3f}", "-to", f"{y:.3f}", "-i", video,
-            "-vf", "scale=480:-2", "-c:v", "libx264", "-crf", "23", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-movflags", "+faststart", out)
+        run(
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-ss",
+            f"{x:.3f}",
+            "-to",
+            f"{y:.3f}",
+            "-i",
+            video,
+            "-vf",
+            "scale=480:-2",
+            "-c:v",
+            "libx264",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
+            out,
+        )
 
     with open(a.dir / "library.jsonl", "a", encoding="utf-8") as f:
-        f.write(json.dumps({"file": out.name, "quote": said, "url": a.url,
-                            "start": round(x, 2), "end": round(y, 2)},
-                           ensure_ascii=False) + "\n")
+        f.write(
+            json.dumps(
+                {"file": out.name, "quote": said, "url": a.url, "start": round(x, 2), "end": round(y, 2)},
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
     print(f"Saved {out}")
 
 
