@@ -128,6 +128,18 @@ class Keys(unittest.TestCase):
         self.press("DOWN")
         self.assertLoop(4.9, 8.1)
 
+    def test_shift_moves_the_ends_half_as_far(self):
+        self.start(5, 8)
+        for key, loop in (
+            ("Shift+LEFT", (4.95, 8)),
+            ("Shift+RIGHT", (5, 8)),
+            ("Shift+UP", (5, 8.05)),
+            ("Shift+DOWN", (5, 8)),
+        ):
+            with self.subTest(key):
+                self.press(key)
+                self.assertLoop(*loop)
+
     def test_i_and_o_use_the_current_position(self):
         self.start(5, 8)
         for key, position, loop in (("i", 6, (6, 8)), ("o", 7, (6, 7))):

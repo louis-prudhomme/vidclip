@@ -4,7 +4,7 @@ local function show()
   local a, b = mp.get_property_number("ab-loop-a"), mp.get_property_number("ab-loop-b")
   mp.osd_message(
     string.format(
-      "%.1fs -> %.1fs  (%.1fs)\nLeft/Right: move start   Down/Up: move end\ni / o: start / end here   Enter: save   q: cancel",
+      "%.2fs -> %.2fs  (%.2fs)\nLeft/Right: move start   Down/Up: move end   with Shift: half as far\ni / o: start / end here   Enter: save   q: cancel",
       a,
       b,
       b - a
@@ -43,6 +43,10 @@ mp.add_forced_key_binding("LEFT", "a-", nudge("a", -0.1), rep)
 mp.add_forced_key_binding("RIGHT", "a+", nudge("a", 0.1), rep)
 mp.add_forced_key_binding("DOWN", "b-", nudge("b", -0.1), rep)
 mp.add_forced_key_binding("UP", "b+", nudge("b", 0.1), rep)
+mp.add_forced_key_binding("Shift+LEFT", "a-fine", nudge("a", -0.05), rep)
+mp.add_forced_key_binding("Shift+RIGHT", "a+fine", nudge("a", 0.05), rep)
+mp.add_forced_key_binding("Shift+DOWN", "b-fine", nudge("b", -0.05), rep)
+mp.add_forced_key_binding("Shift+UP", "b+fine", nudge("b", 0.05), rep)
 mp.add_forced_key_binding("i", "a-here", here("a"))
 mp.add_forced_key_binding("o", "b-here", here("b"))
 -- mpv's own key for A-B loops, which would clear this one

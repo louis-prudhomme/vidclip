@@ -71,6 +71,7 @@ mpv then loops the passage:
 |---|---|
 | ← / → | Move the start by 0.1 s |
 | ↓ / ↑ | Move the end by 0.1 s |
+| Shift + arrow | The same, by 0.05 s |
 | `i` / `o` | Start / end at the current position |
 | Enter | Save |
 | `q` | Cancel |
