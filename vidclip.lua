@@ -1,12 +1,21 @@
 -- vidclip.lua: mpv script that vidclip loads: the keys that move the ends of the loop, and Enter to save them.
 local out = mp.get_opt("clip-out")
+-- 3:07:04.50, or 7:04.50 in the first hour
+local function stamp(t)
+  t = math.floor(t * 100 + 0.5) / 100
+  local hours, minutes, seconds = math.floor(t / 3600), math.floor(t / 60) % 60, t % 60
+  if hours > 0 then
+    return string.format("%d:%02d:%05.2f", hours, minutes, seconds)
+  end
+  return string.format("%d:%05.2f", minutes, seconds)
+end
 local function show()
   local a, b = mp.get_property_number("ab-loop-a"), mp.get_property_number("ab-loop-b")
   mp.osd_message(
     string.format(
-      "%.2fs -> %.2fs  (%.2fs)\nLeft/Right: move start   Down/Up: move end   with Shift: half as far\ni / o: start / end here   Enter: save   q: cancel",
-      a,
-      b,
+      "%s -> %s  (%.2fs)\nLeft/Right: move start   Down/Up: move end   with Shift: half as far\ni / o: start / end here   Enter: save   q: cancel",
+      stamp(a),
+      stamp(b),
       b - a
     ),
     6

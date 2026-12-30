@@ -149,6 +149,16 @@ class Keys(unittest.TestCase):
             self.press(key)
             self.assertLoop(*loop)
 
+    def test_i_and_o_extend_the_loop(self):
+        """After a click on the progress bar, outside the loop."""
+        self.start(5, 8)
+        for key, position, loop in (("o", 12, (5, 12)), ("i", 2, (2, 12))):
+            self.command("seek", position, "absolute+exact")
+            while json.loads(self.ipc.readline()).get("event") != "playback-restart":
+                pass
+            self.press(key)
+            self.assertLoop(*loop)
+
     def test_loop_keeps_a_length(self):
         self.start(5, 5.25)
         self.press("RIGHT", "DOWN", "UP")  # the first two would leave less than 0.2 s
@@ -205,6 +215,7 @@ class WholeTool(unittest.TestCase):
         # The user's own mpv scripts could take vidclip's keys
         (scripts / "own.lua").write_text(f'io.open("{home}/own-script-ran", "w"):close()')
         shutil.copy(video, cache / "abcdefghijk.mkv")
+        shutil.copy(video, cache / "abcdefghijk.1280.mkv")
         segs = [{"utf8": "bonjour"}, {"utf8": " tout", "tOffsetMs": 500}, {"utf8": " le monde", "tOffsetMs": 1000}]
         (cache / "abcdefghijk.fr-orig.json3").write_text(
             json.dumps({"events": [{"tStartMs": 5000, "dDurationMs": 2000, "segs": segs}]})
@@ -228,25 +239,21 @@ class WholeTool(unittest.TestCase):
             "XDG_CONFIG_HOME": "",
             "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
         }
-        result = subprocess.run(
-            [
-                sys.executable,
-                str(home / "vidclip"),
-                "https://youtu.be/abcdefghijk",
-                "bonjour tout",
-                "--dir",
-                str(home / "clips"),
-            ],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        command = [sys.executable, str(home / "vidclip"), "https://youtu.be/abcdefghijk", "bonjour tout"]
+        command += ["--dir", str(home / "clips")]
+        # The second one, larger than the video, keeps its width
+        for more in ([], ["--yes", "--width", "1280", "--name", "large"]):
+            result = subprocess.run([*command, *more], env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
         self.assertFalse((home / "own-script-ran").exists())
-        entry = json.loads((home / "clips/library.jsonl").read_text(encoding="utf-8"))
+        entries = [json.loads(line) for line in (home / "clips/library.jsonl").read_text("utf-8").splitlines()]
+        entry = entries[0]
         self.assertEqual((entry["quote"], entry["start"]), ("bonjour tout", 4.7))
+        self.assertEqual(entries[1], {**entry, "file": "large.mp4"})  # --yes is Enter at once
+        probe = ["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "stream=width", "-of", "csv=p=0"]
+        width = subprocess.run([*probe, str(home / "clips/large.mp4")], capture_output=True, text=True, check=True)
+        self.assertEqual(width.stdout.strip(), "640")
         probe = subprocess.run(
             [
                 "ffprobe",

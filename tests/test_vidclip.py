@@ -235,6 +235,36 @@ class SpokenCode(unittest.TestCase):
         self.assertIsNone(self.code(None, "en-orig", "de-orig"))
 
 
+class Stamp(unittest.TestCase):
+    def test_times(self):
+        for t, digits, expected in (
+            (0, 1, "0:00.0"),
+            (59.94, 1, "0:59.9"),
+            (59.96, 1, "1:00.0"),
+            (3599.96, 1, "1:00:00.0"),
+            (11224.5, 1, "3:07:04.5"),
+            (61.234, 2, "1:01.23"),
+        ):
+            with self.subTest(t):
+                self.assertEqual(vidclip.stamp(t, digits), expected)
+
+
+class CleanUrl(unittest.TestCase):
+    def test_youtube(self):
+        for url in (
+            f"https://youtu.be/{VIDEO}?si=tracking&t=12",
+            f"https://www.youtube.com/watch?v={VIDEO}&list=PL123&index=4",
+            f"https://m.youtube.com/shorts/{VIDEO}",
+            f"youtube.com/live/{VIDEO}",
+        ):
+            with self.subTest(url):
+                self.assertEqual(vidclip.clean_url(url, VIDEO), URL)
+
+    def test_another_site_keeps_its_url(self):
+        for url in ("https://example.com/v?id=1", f"https://example.com/?u=https://youtu.be/{VIDEO}"):
+            self.assertEqual(vidclip.clean_url(url, "1"), url)
+
+
 class Platforms(unittest.TestCase):
     def paths(self, platform, **env):
         with (
@@ -245,13 +275,28 @@ class Platforms(unittest.TestCase):
         return str(module.CACHE), str(module.CLIPS)
 
     def test_macos(self):
-        self.assertEqual(self.paths("darwin"), ("/home/me/Library/Caches/vidclip", "/home/me/Movies/reactions"))
+        self.assertEqual(self.paths("darwin"), ("/home/me/Library/Caches/vidclip", "/home/me/Movies/vidclip"))
 
     def test_linux(self):
-        self.assertEqual(self.paths("linux"), ("/home/me/.cache/vidclip", "/home/me/Videos/reactions"))
+        self.assertEqual(self.paths("linux"), ("/home/me/.cache/vidclip", "/home/me/Videos/vidclip"))
 
     def test_xdg_cache(self):
         self.assertEqual(self.paths("linux", XDG_CACHE_HOME="/x")[0], "/x/vidclip")
+
+    def test_xdg_videos(self):
+        with tempfile.TemporaryDirectory() as home:
+            (Path(home) / ".config").mkdir()
+            for line, expected in (
+                ('XDG_VIDEOS_DIR="$HOME/Vidéos"', f"{home}/Vidéos/vidclip"),
+                ('XDG_VIDEOS_DIR="/mnt/my \\"films\\""', '/mnt/my "films"/vidclip'),
+                ('XDG_VIDEOS_DIR="$HOME/"', f"{home}/Videos/vidclip"),  # none
+                ('#XDG_VIDEOS_DIR="$HOME/no"', f"{home}/Videos/vidclip"),
+            ):
+                with self.subTest(line):
+                    text = f'XDG_MUSIC_DIR="$HOME/Musique"\n{line}\n'
+                    (Path(home) / ".config/user-dirs.dirs").write_text(text, encoding="utf-8")
+                    self.assertEqual(self.paths("linux", HOME=home)[1], expected)
+            self.assertEqual(self.paths("linux", HOME=home, XDG_VIDEOS_DIR="/v")[1], "/v/vidclip")
 
 
 class Cache(unittest.TestCase):
@@ -289,7 +334,7 @@ class Cache(unittest.TestCase):
             mock.patch("builtins.print"),
         ):
             try:
-                return vidclip.get_video(URL, VIDEO, self.cache), run.call_count
+                return vidclip.get_video(URL, VIDEO, self.cache, 480), run.call_count
             except SystemExit as error:
                 return error.code, run.call_count
 
@@ -307,7 +352,9 @@ class Cache(unittest.TestCase):
 YT_DLP = """
 info = {"id": "abcdefghijk", "language": "fr", "automatic_captions": {"en": [], "fr": [], "fr-orig": []}}
 info.update(json.loads(os.environ["INFO"]))
-config = [] if "--ignore-config" in args else os.environ["CONFIG"].split()
+config = os.environ["CONFIG"].split()
+if "--ignore-config" in args:
+    sys.exit("The user's configuration has to be read: it may hold their proxy.")
 if "--download-archive" in config and "--no-download-archive" not in args:
     print("null")
 elif "--dump-single-json" in args:
@@ -320,8 +367,11 @@ elif "--write-auto-subs" in args:
     open(path, "w").write(os.environ["CAPTIONS"])
 else:
     cut = "--sponsorblock-remove" in config and "--no-sponsorblock" not in args
-    path = args[args.index("-o") + 1].replace("%(ext)s", "opus" if "-x" in config else "mkv")
-    open(path, "w").write("cut" if cut else "whole")
+    exts = ["opus"] if "-x" in config else ["mkv"]
+    if "--keep-video" in args:
+        exts += ["mkv", "f137.mp4", "f140.m4a"]
+    for ext in [] if "--skip-download" in config else exts:
+        open(args[args.index("-o") + 1].replace("%(ext)s", ext), "w").write("cut" if cut else "whole")
 """
 MPV = """
 out = next(a.split("clip-out=")[1] for a in args if "clip-out=" in a)
@@ -331,6 +381,9 @@ if os.environ["SAVE"]:
 """
 # When it fails or is interrupted, the real one leaves the beginning of the clip.
 FFMPEG = """
+if "-encoders" in args:
+    print(os.environ["ENCODERS"])
+    sys.exit()
 if os.environ["FAIL"]:
     open(args[-1], "w").write("beginning")
     if os.environ["FAIL"] == "interrupted":
@@ -351,7 +404,7 @@ class EndToEnd(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
         self.calls = self.home / "calls"
-        self.clips = self.home / vidclip.CLIPS.relative_to(Path.home())
+        self.clips = self.home / ("Movies/vidclip" if sys.platform == "darwin" else "Videos/vidclip")
         self.clips.mkdir(parents=True)
         (self.home / "bin").mkdir()
         for name, body in (("yt-dlp", YT_DLP), ("mpv", MPV), ("ffmpeg", FFMPEG)):
@@ -363,16 +416,16 @@ class EndToEnd(unittest.TestCase):
             path.chmod(0o755)
 
     def called(self, name):
-        """The arguments of each call of this tool in the last run."""
+        """The arguments of each call of this tool in the last run, except to list its encoders."""
         calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
-        return [args for tool, *args in calls if tool == name]
+        return [args for tool, *args in calls if tool == name and "-encoders" not in args]
 
     def configure(self, text):
         path = self.home / ".config/vidclip/config"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
 
-    def vidclip(self, *args, save="loop", answer="", fail="", config="", **info):
+    def vidclip(self, *args, save="loop", answer="", fail="", config="", encoders=" V....D libx264  H.264", **info):
         self.calls.write_text("")
         env = {
             "HOME": str(self.home),
@@ -381,6 +434,7 @@ class EndToEnd(unittest.TestCase):
             "SAVE": save,
             "INFO": json.dumps(info),
             "FAIL": fail,
+            "ENCODERS": encoders,
             "CONFIG": config,
             **COVERAGE,
             "CAPTIONS": os.environ.get("CAPTIONS")
@@ -448,6 +502,11 @@ class EndToEnd(unittest.TestCase):
 
     def test_longest_passage(self):
         self.assertIn('"au revoir" not found', self.vidclip(URL, "bonjour", "au revoir", "--max", "2").stderr)
+        # From 1 to 3.3 s
+        for args in ((), ("au revoir",)):
+            result = self.vidclip(URL, "bonjour tout le monde", *args, "--max", "2")
+            self.assertIn("lasts 2.3 s, more than --max (2 s)", result.stderr)
+        self.assertEqual(self.vidclip(URL, "bonjour tout le monde", "--max", "2.5").returncode, 0)
 
     def test_given_language(self):
         self.assertEqual(self.vidclip("--lang", "en", URL, "bonjour").returncode, 0)
@@ -478,7 +537,7 @@ class EndToEnd(unittest.TestCase):
     def test_failed_encoding_leaves_nothing(self):
         result = self.vidclip(URL, "bonjour", fail="1", save="1.23 1.87")
         self.assertIn("ffmpeg failed (exit code 3)", result.stderr)
-        self.assertIn("1.23 s -> 1.87 s", result.stdout)  # chosen by hand: not to be lost
+        self.assertIn("0:01.23 -> 0:01.87", result.stdout)  # chosen by hand: not to be lost
         self.assertEqual(list(self.clips.iterdir()), [])
 
     def test_interrupted_encoding_leaves_nothing(self):
@@ -498,6 +557,15 @@ class EndToEnd(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 clip = self.clips / json.loads((self.clips / "library.jsonl").read_text().splitlines()[-1])["file"]
                 self.assertEqual(clip.read_text(), "whole")
+                cache = self.home / ("Library/Caches" if sys.platform == "darwin" else ".cache") / "vidclip"
+                self.assertEqual(
+                    sorted(p.name for p in cache.iterdir()), ["abcdefghijk.fr-orig.json3", "abcdefghijk.mkv"]
+                )
+
+    def test_yt_dlp_configuration_without_downloads(self):
+        result = self.vidclip(URL, "bonjour", config="--skip-download")
+        self.assertIn("as told by its own configuration", result.stderr)
+        self.assertEqual(len(self.called("yt-dlp")), 4)  # information, captions, and two attempts
 
     def test_download_is_one_small_sdr_video(self):
         self.vidclip(URL, "bonjour")
@@ -521,14 +589,59 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(names, {"мой-клип.mp4", "日本語-クリップ.mp4"})
 
     def test_missing_folder_stops_before_the_download(self):
-        for args in ((), ("--dir", str(self.home / "nowhere"))):
+        for args, config in ((("--dir", str(self.home / "nowhere")), ""), ((), "dir = ~/nowhere")):
             with self.subTest(args):
-                self.clips.exists() and self.clips.rmdir()
+                self.configure(config)
                 result = self.vidclip(URL, "bonjour", *args)
                 self.assertIn("does not exist", result.stderr)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(self.calls.read_text(), "")
-                self.assertFalse(self.clips.exists() or (self.home / "nowhere").exists())
+                self.assertFalse((self.home / "nowhere").exists())
+
+    def test_default_folder_is_created(self):
+        self.clips.rmdir()
+        self.clips.parent.rmdir()
+        self.assertEqual(self.vidclip(URL, "bonjour").returncode, 0)
+        self.assertTrue((self.clips / "bonjour.mp4").exists())
+
+    def test_ffmpeg_without_its_encoder_stops_before_the_download(self):
+        result = self.vidclip(URL, "bonjour", encoders=" V....D libopenh264  H.264")
+        self.assertIn("lacks the libx264 encoder", result.stderr)
+        self.assertEqual(self.called("yt-dlp"), [])
+
+    def test_width(self):
+        def sizes():
+            return [a[a.index("-S") + 1].split(",")[0] for a in self.called("yt-dlp") if "-S" in a]
+
+        # A smaller clip is cut out of the same video, a larger one needs another
+        for width, downloads in (("480", ["res:480"]), ("320", []), ("1080", ["res:1080"]), ("1080", [])):
+            with self.subTest(width, downloads=downloads):
+                result = self.vidclip(URL, "bonjour", "--width", width)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(sizes(), downloads)
+                (args,) = self.called("ffmpeg")
+                self.assertIn(f"min({width},iw)", args[args.index("-vf") + 1])
+        self.configure("width = 720")
+        self.vidclip(URL, "bonjour")
+        self.assertEqual(sizes(), ["res:720"])
+        for wrong in ("0", "-5", "wide"):
+            self.assertIn("--width", self.vidclip(URL, "bonjour", f"--width={wrong}").stderr)
+
+    def test_yes_asks_nothing(self):
+        (self.home / "bin/mpv").unlink()
+        several = json.dumps(captions((1000, "bonjour toi"), (9000, "bonjour vous"), (12000, "au revoir")))
+        with mock.patch.dict("os.environ", CAPTIONS=several):
+            result = self.vidclip(URL, "bonjour", "--yes")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.vidclip(URL, "bonjour vou", "au revoirs", "-y")
+        entries = [json.loads(line) for line in (self.clips / "library.jsonl").read_text().splitlines()]
+        self.assertEqual(
+            [(e["quote"], e["start"]) for e in entries], [("bonjour", 0.7), ("bonjour vous au revoir", 8.7)]
+        )
+
+    def test_saves_a_clean_url(self):
+        self.vidclip(f"https://youtu.be/{VIDEO}?si=tracking", "bonjour")
+        self.assertEqual(json.loads((self.clips / "library.jsonl").read_text())["url"], URL)
 
     def test_folder_that_cannot_be_written_stops_before_the_download(self):
         path = self.home / "file"
@@ -561,8 +674,12 @@ class EndToEnd(unittest.TestCase):
                 self.assertIn(message, result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
 
-    def test_says_when_the_only_match_is_not_exact(self):
-        self.assertIn('84%: "au revoir"', self.vidclip(URL, "au devoirs").stdout)
+    def test_asks_when_the_only_match_is_not_exact(self):
+        result = self.vidclip(URL, "au devoirs", answer="\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("84%", result.stdout)
+        self.assertIn("Which one?", result.stdout)
+        self.assertIn('84%: "au revoir"', self.vidclip(URL, "au devoirs", "--yes").stdout)
         self.assertNotIn("%", self.vidclip(URL, "au revoir").stdout)
 
     def test_says_when_the_list_of_matches_is_cut(self):

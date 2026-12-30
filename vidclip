@@ -6,16 +6,18 @@
     vidclip --clear-cache                            delete the downloaded videos
 
 The words are looked up in YouTube's automatic captions, ignoring accents and small
-differences. mpv then loops the passage, to adjust both ends before saving it.
-Clips are 480px-wide MP4s in ~/Movies/reactions (~/Videos/reactions on Linux), which has
-to exist, or in the folder given by --dir or by the configuration file. library.jsonl
-indexes them (quote, URL and times). Nothing is ever overwritten.
+differences. mpv then loops the passage, to adjust both ends before saving it; with --yes,
+vidclip asks nothing and takes the best match as it is.
+Clips are 480px-wide MP4s, unless --width says otherwise, in ~/Movies/vidclip
+(~/Videos/vidclip on Linux) or in the existing folder given by --dir or by the
+configuration file. library.jsonl indexes them (quote, URL and times). Nothing is ever
+overwritten.
 
 Videos and captions are kept in a cache until no clip has used them for 30 days, so
 cutting another clip out of the same video downloads nothing.
 
-~/.config/vidclip/config changes the defaults of --dir, --lang and --max, with lines such
-as "dir = ~/clips".
+~/.config/vidclip/config changes the defaults of --dir, --lang, --max and --width, with
+lines such as "dir = ~/clips".
 """
 
 import argparse
@@ -33,14 +35,34 @@ from pathlib import Path
 
 __version__ = "1.1.0"
 
+CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+CONFIG = CONFIG_HOME / "vidclip/config"
+
+
+def videos():
+    """The user's folder for videos on Linux, whose name depends on their language."""
+    folder = os.environ.get("XDG_VIDEOS_DIR", "")
+    if not folder:
+        try:
+            text = (CONFIG_HOME / "user-dirs.dirs").read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            text = ""
+        for line in re.findall(r'^\s*XDG_VIDEOS_DIR="(.*)"', text, re.MULTILINE):
+            folder = re.sub(r"\\(.)", r"\1", line)
+    folder = Path(re.sub(r"^\$HOME(?=/|$)", lambda _: str(Path.home()), folder))
+    # The home folder itself means that there is none
+    return folder if folder.is_absolute() and folder != Path.home() else Path.home() / "Videos"
+
+
 if sys.platform == "darwin":
     CACHE = Path.home() / "Library/Caches/vidclip"
-    CLIPS = Path.home() / "Movies/reactions"
+    CLIPS = Path.home() / "Movies/vidclip"
 else:
     CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "vidclip"
-    CLIPS = Path.home() / "Videos/reactions"
-CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "vidclip/config"
+    CLIPS = videos() / "vidclip"
 CACHE_DAYS = 30
+# Of the clips, in pixels
+WIDTH = 480
 
 # mpv script, next to this file (resolved, as this one may be a link in a PATH folder)
 LUA = Path(__file__).resolve().parent / "vidclip.lua"
@@ -94,8 +116,11 @@ def tokens(text):
     return UNSPACED.sub(r" \g<0> ", plain(text)).split()
 
 
-def stamp(t):
-    return f"{int(t // 60)}:{t % 60:04.1f}"
+def stamp(t, digits=1):
+    """3:07:04.5, or 7:04.5 in the first hour."""
+    t = round(t, digits)  # first, or 59.96 would be 0:60.0
+    hours, minutes, seconds = int(t // 3600), int(t // 60) % 60, f"{t % 60:0{digits + 3}.{digits}f}"
+    return f"{hours}:{minutes:02}:{seconds}" if hours else f"{minutes}:{seconds}"
 
 
 def load_words(path):
@@ -199,19 +224,19 @@ def heard(words, first, last, loop, kept):
     return quote(words, inside[0], inside[-1]) if inside else ""
 
 
-def choose(words, matches, phrase):
+def choose(words, matches, phrase, best=False):
+    """The match that the user wants: the best one, without asking, if told so or if it is the only exact one."""
     if not matches:
         sys.exit(f'"{phrase}" not found. Try fewer words, or other words nearby.')
-    if len(matches) == 1:
+    # A single match with these very words
+    if best or matches[0][0] == 1 and (len(matches) == 1 or matches[1][0] < 1):
         score, i, j = matches[0]
         if score < 1:
             print(f'Closest match, {score:.0%}: "{quote(words, i, j)}"')
         return matches[0]
-    if matches[0][0] == 1 and matches[1][0] < 1:
-        return matches[0]  # the only one with these very words
     shown = matches[:SHOWN]
     for k, (score, i, j) in enumerate(shown, 1):
-        print(f"{k:2}. {stamp(words[i][0]):>7}  {score:4.0%}  ...{quote(words, i - 5, j + 5)}...")
+        print(f"{k:2}. {stamp(words[i][0]):>9}  {score:4.0%}  ...{quote(words, i - 5, j + 5)}...")
     if len(matches) > SHOWN:
         print(f"And {len(matches) - SHOWN} more: give more words to find them.")
     answer = input("Which one? [1] ").strip() or "1"
@@ -259,6 +284,12 @@ def spoken_code(info):
     if len(originals) == 1:
         return originals[0]
     return language if language in available else None
+
+
+def clean_url(url, vid):
+    """URL to find the video again, without what came with a YouTube link: playlist, tracking..."""
+    youtube = re.match(r"(?:https?://)?(?:[\w-]+\.)*(?:youtube(?:-nocookie)?\.com|youtu\.be)/", url)
+    return f"https://www.youtube.com/watch?v={vid}" if youtube else url
 
 
 def get_captions(url, lang, cache):
@@ -321,20 +352,25 @@ def get_captions(url, lang, cache):
     return info["id"], path
 
 
-def get_video(url, vid, cache):
+def get_video(url, vid, cache, width):
     """Path of the whole video. Faster than one passage of it, which has to be re-encoded."""
+    # yt-dlp's "res" is the smaller side: the width of a vertical video, and less than the
+    # width of the others. So this is always enough for the clip.
+    res = max(width, WIDTH)
+    name = vid if res == WIDTH else f"{vid}.{res}"
     # mkv holds any pair of streams; a video that comes as one file keeps its format.
     suffixes = ("mkv", "mp4", "webm")
-    path = cached(cache, vid, suffixes)
+    path = cached(cache, name, suffixes)
+    before = set(cache.iterdir())
     # YouTube now and then answers "403 Forbidden" for a video it serves a moment
     # later. Each attempt asks for new links, so a few of them are enough.
     extra = []
     for attempt in range(3):
         if path:
-            return path
+            break
         print("Trying again..." if attempt else "Downloading the video...", flush=True)
         time.sleep(2 * attempt)
-        # 480p is enough for clips 480px wide. HDR would need its colours converted.
+        # HDR would need its colours converted.
         done = subprocess.run(
             [
                 *YT_DLP,
@@ -344,23 +380,34 @@ def get_video(url, vid, cache):
                 "-f",
                 "bv*+ba/b",
                 "-S",
-                "res:480,hdr:SDR",
+                f"res:{res},hdr:SDR",
                 "--merge-output-format",
                 "mkv",
                 "-o",
-                str(cache / f"{vid}.%(ext)s"),
+                str(cache / f"{name}.%(ext)s"),
                 "--",
                 url,
             ]
         )
-        path = cached(cache, vid, suffixes)
+        path = cached(cache, name, suffixes)
         if not path and done.returncode == 0:
-            # It did something else, as told by the user's configuration: -x, for instance,
-            # which no option undoes.
-            extra = ["--ignore-config"]
-    return path or sys.exit(
-        "Could not download the video. Try later, update yt-dlp, or check that it has a JavaScript runtime (Deno)."
-    )
+            if extra:
+                sys.exit(
+                    "yt-dlp did not save the video, as told by its own configuration. Look for what skips downloads."
+                )
+            # The user's configuration turned the video into something else: -x, for instance,
+            # which no option undoes. Not --ignore-config, which would also drop their proxy.
+            extra = ["--keep-video"]
+    if not path:
+        sys.exit(
+            "Could not download the video. Try later, update yt-dlp, or check that it has a JavaScript runtime (Deno)."
+        )
+    if extra:
+        # What --keep-video keeps too, and what the video was turned into
+        for other in set(cache.iterdir()) - before - {path}:
+            if other.name.startswith(f"{name}.") and other.suffix != ".json3":
+                other.unlink()
+    return path
 
 
 def read_config(path):
@@ -376,20 +423,61 @@ def read_config(path):
         name, equals, value = (part.strip() for part in line.partition("="))
         if not name or name.startswith("#"):
             continue
-        if not equals or not value or name not in ("dir", "lang", "max"):
-            sys.exit(f'{path}:{number}: expected "dir = ...", "lang = ..." or "max = ...", not "{line.strip()}"')
+        if not equals or not value or name not in ("dir", "lang", "max", "width"):
+            sys.exit(f'{path}:{number}: expected dir, lang, max or width, as in "lang = fr", not "{line.strip()}"')
         config[name] = value
     return config
 
 
+def pixels(text):
+    width = int(text)
+    if width < 2:
+        raise ValueError
+    return width
+
+
+def check_encoder():
+    """Stop now, rather than once the clip is chosen, if ffmpeg cannot encode it."""
+    if " libx264 " not in run("ffmpeg", "-v", "error", "-encoders", stdout=subprocess.PIPE, text=True).stdout:
+        sys.exit("This ffmpeg lacks the libx264 encoder. Install a complete one: on Fedora, RPM Fusion's.")
+
+
 def check_folder(folder):
     """Stop now, rather than once the clip is chosen, if it cannot be saved there."""
+    if folder == CLIPS:
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            sys.exit(f"Cannot create {folder}: {e.strerror}")
+    # Another one may be a typing mistake, or a disk that is not there
     if not folder.exists():
         sys.exit(f"{folder} does not exist. Create it, or give another folder with --dir or in {CONFIG}.")
     try:
         tempfile.TemporaryFile(dir=folder).close()
     except OSError as e:
         sys.exit(f"Cannot write in {folder}: {e.strerror}")
+
+
+def adjust(video, a, b):
+    """The ends that the user chooses in mpv, which loops from a to b."""
+    with tempfile.TemporaryDirectory() as tmp:
+        chosen = Path(tmp) / "chosen.txt"
+        run(
+            "mpv",
+            "--no-config",
+            "--keep-open=yes",
+            "--force-window=yes",
+            f"--script={LUA}",
+            f"--script-opts=clip-out={chosen}",
+            f"--start={a:.3f}",
+            f"--ab-loop-a={a:.3f}",
+            f"--ab-loop-b={b:.3f}",
+            video,
+        )
+        if not chosen.exists():
+            sys.exit("Cancelled, nothing saved.")
+        x, y = map(float, chosen.read_text().split())
+    return x, y
 
 
 def save(clip, folder, base):
@@ -420,8 +508,15 @@ def main():
         "--dir",
         type=lambda folder: Path(folder).expanduser(),
         default=CLIPS,
-        help=f"existing folder where clips are saved (default: ~/{CLIPS.relative_to(Path.home())})",
+        help=f"existing folder where clips are saved (default: {CLIPS})".replace("%", "%%"),
     )
+    ap.add_argument(
+        "--width",
+        type=pixels,
+        default=WIDTH,
+        help=f"width of the clip in pixels, if the video has it (default: {WIDTH})",
+    )
+    ap.add_argument("-y", "--yes", action="store_true", help="ask nothing: best match, without mpv to adjust its ends")
     ap.add_argument(
         "--clear-cache",
         action=ClearCache,
@@ -432,12 +527,14 @@ def main():
     ap.set_defaults(**read_config(CONFIG))
     a = ap.parse_args()
 
-    missing = [tool for tool in ("yt-dlp", "ffmpeg", "mpv") if not shutil.which(tool)]
+    needed = ("yt-dlp", "ffmpeg") if a.yes else ("yt-dlp", "ffmpeg", "mpv")
+    missing = [tool for tool in needed if not shutil.which(tool)]
     if missing:
         how = f"Run: brew install {' '.join(missing)}" if sys.platform == "darwin" else "See your package manager."
         sys.exit(f"Not installed: {', '.join(missing)}. {how}")
 
     check_folder(a.dir)
+    check_encoder()
     CACHE.mkdir(parents=True, exist_ok=True)
     prune(CACHE)
     vid, captions = get_captions(a.url, a.lang, CACHE)
@@ -449,40 +546,25 @@ def main():
         )
     words = load_words(captions)
 
-    _, first, last = choose(words, search(words, a.start), a.start)
-    if a.end:
-        limit = words[first][0] + a.max
-        hi = next((k for k, w in enumerate(words) if w[0] > limit), len(words))
-        _, _, last = choose(words, search(words, a.end, first, hi), a.end)
-
+    _, first, last = choose(words, search(words, a.start), a.start, a.yes)
     begin = words[first][0]
+    length = word_end(words, last) - begin
+    if length > a.max:
+        sys.exit(f"This passage lasts {length:.1f} s, more than --max ({a.max:g} s).")
+    if a.end:
+        hi = next((k for k in range(first, len(words)) if word_end(words, k) > begin + a.max), len(words))
+        _, _, last = choose(words, search(words, a.end, first, hi), a.end, a.yes)
+
     finish = word_end(words, last)
     print(f"{stamp(begin)} -> {stamp(finish)}  {quote(words, first, last)}")
 
-    video = get_video(a.url, vid, CACHE)
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp = Path(tmp)
-        chosen = tmp / "chosen.txt"
-        loop = max(0, begin - 0.3), finish + 0.8
-        run(
-            "mpv",
-            "--no-config",
-            "--keep-open=yes",
-            "--force-window=yes",
-            f"--script={LUA}",
-            f"--script-opts=clip-out={chosen}",
-            f"--start={loop[0]:.3f}",
-            f"--ab-loop-a={loop[0]:.3f}",
-            f"--ab-loop-b={loop[1]:.3f}",
-            video,
-        )
-        if not chosen.exists():
-            sys.exit("Cancelled, nothing saved.")
-        x, y = map(float, chosen.read_text().split())
+    video = get_video(a.url, vid, CACHE, a.width)
+    loop = max(0, begin - 0.3), finish + 0.8
+    x, y = loop if a.yes else adjust(video, *loop)
 
     said = heard(words, first, last, loop, (x, y))
     # Before ffmpeg, which may fail: the ends were chosen by hand
-    print(f"Saving {x:.2f} s -> {y:.2f} s  {said}", flush=True)
+    print(f"Saving {stamp(x, 2)} -> {stamp(y, 2)}  {said}", flush=True)
     base = plain(a.name or said).replace(" ", "-")[:60].strip("-") or vid
     # Next to the clips, to take its name only once complete
     with tempfile.TemporaryDirectory(dir=a.dir, prefix=".vidclip-") as tmp:
@@ -499,7 +581,7 @@ def main():
             "-i",
             video,
             "-vf",
-            "scale=480:-2",
+            f"scale='trunc(min({a.width},iw)/2)*2':-2",  # H.264 needs even sizes
             "-c:v",
             "libx264",
             "-crf",
@@ -517,7 +599,13 @@ def main():
     with open(a.dir / "library.jsonl", "a", encoding="utf-8") as f:
         f.write(
             json.dumps(
-                {"file": out.name, "quote": said, "url": a.url, "start": round(x, 2), "end": round(y, 2)},
+                {
+                    "file": out.name,
+                    "quote": said,
+                    "url": clean_url(a.url, vid),
+                    "start": round(x, 2),
+                    "end": round(y, 2),
+                },
                 ensure_ascii=False,
             )
             + "\n"
