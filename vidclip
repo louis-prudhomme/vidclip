@@ -31,7 +31,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 if sys.platform == "darwin":
     CACHE = Path.home() / "Library/Caches/vidclip"
